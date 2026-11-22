@@ -2,6 +2,7 @@ import math
 import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,19 +10,25 @@ import pytest
 from arm_bridge import protocol as p
 from arm_bridge.bridge import ArmBridge
 from arm_bridge.fake_board import BoardSim, serve
-from arm_bridge.planner import ArmConfig, PlanError, plan_run
+from arm_bridge.planner import PlanError, load_config, plan_run
 
-CONFIG = Path(__file__).resolve().parent.parent / 'config' / 'arm.yaml'
+CONFIG = Path(__file__).resolve().parents[2] / 'arm_config' / 'config' / 'arm.yaml'
 
 
 @pytest.fixture
 def config():
-    return ArmConfig.load(CONFIG)
+    return load_config(CONFIG)
+
+
+def _driver_table():
+    """The DRIVER and COMMIT lines for arm_config's table, hand-typed style."""
+    rows = load_config(CONFIG).driver_rows()
+    return ['DRIVER ' + ' '.join(str(v) for v in row) for row in rows] + [f'COMMIT {len(rows)}']
 
 
 def _ready_sim():
     sim = BoardSim()
-    for line in ['HELLO', 'LIMITS THETA -8000 8000 4000', 'LIMITS Z -60000 0 9000',
+    for line in ['HELLO', *_driver_table(), 'LIMITS THETA -8000 8000 4000', 'LIMITS Z -60000 0 9000',
                  'LIMITS R -32000 0 9000', 'LIMITS YAW -2000 2000 2000',
                  'LIMITS PITCH -1000 1000 2000', 'LIMITS FOCUS 0 13000 9000', 'ENABLE',
                  'SETPOS 0 0 0 0 0 0']:
@@ -51,10 +58,89 @@ def test_hand_typed_request_has_no_seq():
 
 def test_motion_needs_limits_homing_and_enable():
     sim = BoardSim()
+    assert 'NOT_CONFIGURED' in sim.handle('1 SEG 20000 0 0 0 0 0 0', 0)[0]
+    for line in _driver_table():
+        assert ' OK ' in sim.handle(line, 0)[0], line
     assert 'NO_LIMITS' in sim.handle('1 SEG 20000 0 0 0 0 0 0', 0)[0]
     sim = _ready_sim()
     sim.handle('DISABLE', 0)
     assert 'NOT_HOMED' in sim.handle('1 SEG 20000 0 0 0 0 0 0', 0)[0]
+
+
+# ----- fake board: protocol v3 driver table ------------------------------------
+
+def test_not_configured_until_commit():
+    sim = BoardSim()
+    hello = p.parse_line(sim.handle('1 HELLO', 0)[0])
+    assert hello.values['proto'] == '3' and hello.values['configured'] == '0'
+    assert hello.values['joints'] == ','.join(p.JOINTS)
+    for line in ['ENABLE', 'LIMITS Z 0 10 100', 'SETPOS 0 0 0 0 0 0', 'GO', 'HOME',
+                 'STALLSEEK FOCUS 100 1000 30 200']:
+        assert 'NOT_CONFIGURED' in sim.handle(line, 0)[0], line
+    for line in ['STATUS', 'PING', 'STOP', 'CLEAR', 'DISABLE']:
+        assert ' OK ' in sim.handle(line, 0)[0], line
+    for line in _driver_table():
+        assert ' OK ' in sim.handle(line, 0)[0], line
+    assert p.parse_line(sim.handle('HELLO', 0)[0]).values['configured'] == '1'
+
+
+def test_identical_table_recommits_and_a_different_one_is_refused():
+    sim = _ready_sim()
+    sim.handle('HELLO', 0)
+    for line in _driver_table():
+        assert ' OK ' in sim.handle(line, 0)[0], line
+    sim.handle('HELLO', 0)
+    table = _driver_table()
+    table[0] = table[0].replace(' 2000 ', ' 1900 ')    # THETA's current
+    for line in table[:-1]:
+        sim.handle(line, 0)
+    assert 'BAD_STATE' in sim.handle(table[-1], 0)[0]
+
+
+def test_hello_drops_an_uncommitted_table():
+    sim = BoardSim()
+    table = _driver_table()
+    sim.handle(table[0], 0)
+    sim.handle('HELLO', 0)
+    for line in table[1:-1]:
+        sim.handle(line, 0)
+    assert 'count 7, but 6' in sim.handle(table[-1], 0)[0]
+
+
+@pytest.mark.parametrize('change, message', [
+    (lambda t: t[:1] + [t[1].replace(' 6 ', ' 7 ')] + t[2:], 'both on slot 7'),
+    (lambda t: [row for row in t if ' R R ' not in row][:-1] + ['COMMIT 6'], 'R has no driver'),
+    (lambda t: t[:2] + [t[2].replace(' 2000 16', ' 2000 8')] + t[3:], 'same current and'),
+])
+def test_commit_checks_the_table(change, message):
+    sim = BoardSim()
+    lines = change(_driver_table())
+    for line in lines[:-1]:
+        assert ' OK ' in sim.handle(line, 0)[0], line
+    reply = sim.handle(lines[-1], 0)[0]
+    assert 'BAD_ARGS' in reply and message in reply
+    assert not sim.configured
+
+
+@pytest.mark.parametrize('line, message', [
+    ('DRIVER FOCUS FOCUS 2 2209 0 1000 12', 'microsteps'),
+    ('DRIVER FOCUS FOCUS 2 2209 0 1800 16', 'current 50..1750'),
+    ('DRIVER FOCUS FOCUS 9 2209 0 1000 16', 'slot 0..7'),
+    ('DRIVER FOCUS FOCUS 2 2130 0 1000 16', 'type'),
+    ('DRIVER LONGNAME FOCUS 2 2209 0 1000 16', 'name'),
+    ('DRIVER FOCUS LENS 2 2209 0 1000 16', 'DRIVER <name>'),
+])
+def test_driver_checks_each_row(line, message):
+    reply = BoardSim().handle(line, 0)[0]
+    assert 'BAD_ARGS' in reply and message in reply
+
+
+def test_v2_board_needs_no_table():
+    sim = BoardSim(proto=2)
+    hello = p.parse_line(sim.handle('HELLO', 0)[0])
+    assert hello.values['proto'] == '2' and 'configured' not in hello.values
+    assert 'BAD_CMD' in sim.handle('COMMIT 0', 0)[0]
+    assert ' OK ' in sim.handle('LIMITS Z 0 10 100', 0)[0]
 
 
 def test_segment_checks():
@@ -281,6 +367,41 @@ class _DriverBoard(BoardSim):
         return out
 
 
+def test_bridge_sends_the_driver_table_and_reconnects(config, tmp_path):
+    sim = BoardSim()
+    link = _serve_sim(sim, tmp_path)
+    logs = []
+    bridge = ArmBridge(config, link, log=logs.append)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.proto == 3 and bridge.board['configured'] == '1'
+    assert bridge.caps['max_spin_rate'] == 20000 and bridge.caps['min_stall_ma'] == 50
+    assert [row[0] for row in sim.drivers] == ['THETA', 'Z1', 'Z2', 'R', 'YAW', 'PITCH', 'FOCUS']
+    assert sim.focus_run_current() == 1000
+    bridge.disconnect()
+
+    # A restarted bridge with the same table connects again without a reset.
+    bridge = ArmBridge(config, link, log=logs.append)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    bridge.disconnect()
+
+    # A changed table is refused until the board is reset.
+    changed = load_config(CONFIG)
+    changed.joint('YAW').drivers = (replace(changed.joint('YAW').drivers[0], slot=0),)
+    bridge = ArmBridge(changed, link, log=logs.append)
+    bridge.poll()
+    assert not bridge.connected and 'reset the board' in bridge.message
+
+
+def test_bridge_talks_to_a_v2_board(config, tmp_path):
+    sim = BoardSim(proto=2)
+    logs = []
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=logs.append)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.proto == 2 and bridge.caps['max_spin_rate'] == 20000
+    assert any('protocol v2 firmware' in m for m in logs)
+    assert bridge.board['limits'] == '1'
+
+
 def _serve_sim(sim, tmp_path):
     link = str(tmp_path / 'octopus')
     threading.Thread(target=serve, args=(link, sim), daemon=True).start()
@@ -326,8 +447,8 @@ def test_bridge_enables_boards_without_drivers(config, board):
 def _jogging_bridge(config, link):
     camera_path_ik = pytest.importorskip('camera_path_ik.arm_model')
     from arm_bridge.jog import JogGeometry, Jogger, jog_limits
-    urdf = Path(__file__).resolve().parents[2] / 'arm_description_v2' / 'urdf' / 'camera_arm_v2.urdf'
-    model = camera_path_ik.ArmModel.from_urdf(urdf.read_text())
+    robot_description = pytest.importorskip('arm_description_v2').robot_description
+    model = camera_path_ik.ArmModel.from_urdf(robot_description(arm_config_dir=CONFIG.parent))
     jogger = Jogger(JogGeometry.from_model(model), jog_limits(config, model), 0.02)
     bridge = ArmBridge(config, link, log=lambda m: None, jogger=jogger)
     _poll_until(bridge, lambda: bridge.connected and bridge.board)
@@ -358,7 +479,7 @@ def test_bridge_jogs_live_and_stops_when_released(config, board):
     _poll_for(bridge, 1.0, [0, 0, 1, 0, 0, 0])    # Z up
     assert bridge.jog is not None and bridge.board['state'] == p.RUNNING
     z = bridge.positions[1]
-    assert z > -0.3 + 0.05                        # 0.1 m/s after 0.33 s of ramp
+    assert z > config.joint('Z').home + 0.05      # 0.1 m/s after 0.33 s of ramp
     _poll_for(bridge, 1.0, [0, 0, 0, 0, 0, 0])    # let go: ramps down, END, DONE
     assert bridge.jog is None and bridge.board['state'] == p.IDLE
     assert bridge.jog_underruns == 0

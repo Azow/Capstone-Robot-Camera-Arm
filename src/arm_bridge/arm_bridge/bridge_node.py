@@ -18,15 +18,14 @@ The serial port is handled on its own thread, so a slow or missing board never
 blocks ROS callbacks.
 """
 
-import os
 import queue
 import threading
 import time
 
 import rclpy
-from ament_index_python.packages import get_package_share_directory
 from camera_path_interfaces.msg import ArmStatus, JogCommand
 from camera_path_interfaces.srv import MoveJoint
+import camera_path_topics as topics
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -35,13 +34,13 @@ from std_srvs.srv import SetBool, Trigger
 from trajectory_msgs.msg import JointTrajectory
 
 from arm_bridge.bridge import JOG_SEGMENT_US, ArmBridge
-from arm_bridge.jog import JogError, JogGeometry, Jogger, jog_limits
-from arm_bridge.planner import ArmConfig, PlanError
+from arm_bridge.jog import JogGeometry, Jogger, jog_limits
+from arm_bridge.planner import PlanError, load_config, reorder
 
-TRAJECTORY_TOPIC = '/camera_path/trajectory'
-JOINT_TOPIC = '/joint_states'
-STATUS_TOPIC = '/arm/status'
-JOG_TOPIC = '/arm/jog'
+TRAJECTORY_TOPIC = topics.TRAJECTORY
+JOINT_TOPIC = topics.JOINT_STATES
+STATUS_TOPIC = topics.ARM_STATUS
+JOG_TOPIC = topics.ARM_JOG
 
 COMMAND_TIMEOUT = 2.0   # s a service waits for the serial thread
 STATUS_EVERY = 5        # polls per ArmStatus (10 Hz at the default poll_period); the panel
@@ -59,16 +58,13 @@ class BridgeNode(Node):
     def __init__(self):
         super().__init__('arm_bridge')
         self.declare_parameter('port', '/dev/octopus')
-        self.declare_parameter('config', os.path.join(
-            get_package_share_directory('arm_bridge'), 'config', 'arm.yaml'))
+        self.declare_parameter('config', '')   # '' = arm_config's arm.yaml
         self.declare_parameter('poll_period', 0.02)
-        self.declare_parameter('urdf_path', os.path.join(
-            get_package_share_directory('arm_description_v2'), 'urdf', 'camera_arm_v2.urdf'))
+        self.declare_parameter('urdf_path', '')   # '' = arm_description_v2's rendered xacro
         self.declare_parameter('jog_lookahead', 0.06)
         self.declare_parameter('jog_timeout', 0.15)
 
-        config_path = self.get_parameter('config').value
-        self._config = ArmConfig.load(config_path)
+        self._config = load_config(self.get_parameter('config').value or None)
         self._bridge = ArmBridge(self._config, self.get_parameter('port').value,
                                  log=self.get_logger().info,
                                  jogger=self._make_jogger(),
@@ -86,13 +82,14 @@ class BridgeNode(Node):
         b = self._bridge
         for name, function in (('run', self._run), ('stop', b.stop), ('home', b.home),
                                ('clear', b.clear), ('assume_homed', b.assume_homed)):
-            self.create_service(Trigger, f'/arm/{name}', self._trigger_handler(function))
-        self.create_service(SetBool, '/arm/enable', self._on_enable)
-        self.create_service(MoveJoint, '/arm/move_joint', self._on_move_joint)
-        self.create_service(SetBool, '/arm/jog_enable', self._on_jog_enable)
+            self.create_service(Trigger, topics.arm_trigger(name),
+                                self._trigger_handler(function))
+        self.create_service(SetBool, topics.ARM_ENABLE, self._on_enable)
+        self.create_service(MoveJoint, topics.ARM_MOVE_JOINT, self._on_move_joint)
+        self.create_service(SetBool, topics.ARM_JOG_ENABLE, self._on_jog_enable)
         self.create_subscription(JogCommand, JOG_TOPIC, self._on_jog, 10)
 
-        self.get_logger().info(f'Joint config from {config_path}')
+        self.get_logger().info(f'Joint config from {self._config.path}')
         self._running = True
         self._thread = threading.Thread(target=self._serial_loop, daemon=True)
         self._thread.start()
@@ -103,6 +100,7 @@ class BridgeNode(Node):
         if self._bridge.link:
             # Leave the board stopped, not playing a queue nobody is feeding.
             self._bridge.stop()
+        if self._bridge.link:   # stop() drops the link if the board has gone
             self._bridge.link.close()
 
     def _make_jogger(self):
@@ -111,11 +109,11 @@ class BridgeNode(Node):
         path = self.get_parameter('urdf_path').value
         try:
             from camera_path_ik.arm_model import ArmModel   # numpy and the URDF parser
-            with open(path) as f:
-                model = ArmModel.from_urdf(f.read())
+            from arm_description_v2 import load_urdf
+            model = ArmModel.from_urdf(load_urdf(path))
             return Jogger(JogGeometry.from_model(model), jog_limits(self._config, model),
                           JOG_SEGMENT_US / 1e6)
-        except (OSError, ImportError, JogError, ValueError) as e:
+        except Exception as e:   # OSError, ImportError, JogError, ValueError, xacro's
             self.get_logger().warning(f'Live jogging unavailable: {e}')
             return None
 
@@ -171,7 +169,7 @@ class BridgeNode(Node):
         if msg is None or not msg.points:
             return False, 'No path from camera_path_ik yet'
         try:
-            positions = [self._config.reorder(msg.joint_names, list(pt.positions))
+            positions = [reorder(self._config, msg.joint_names, list(pt.positions))
                          for pt in msg.points]
         except PlanError as e:
             return False, str(e)

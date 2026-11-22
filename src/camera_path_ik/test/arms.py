@@ -2,7 +2,20 @@
 
 from pathlib import Path
 
-REAL_URDF = Path(__file__).parents[2] / 'arm_description_v2' / 'urdf' / 'camera_arm_v2.urdf'
+
+
+def _real_urdf():
+    """The real arm (arm_description_v2's xacro, limits from the source tree's arm_config),
+    or None if it can't be rendered here."""
+    try:
+        from arm_description_v2 import robot_description
+        return robot_description(
+            arm_config_dir=Path(__file__).parents[2] / 'arm_config' / 'config')
+    except Exception:   # no xacro or arm_description_v2
+        return None
+
+
+REAL_URDF = _real_urdf()   # URDF text
 
 # A clean test arm with round numbers, so measured values can be checked by hand:
 # Theta axis at the origin, R slide 0.02 m to the side of it, wrist 0.05 m out

@@ -1,0 +1,157 @@
+# The arm's hardware config: the ONE place these numbers live (docs/source_of_truth_plan.md).
+# Change a value here, then restart arm_bridge. A change to the driver table (slot, type,
+# current, microsteps, invert_dir) also needs a board reset. Check a change by eye with
+#   ros2 run arm_config arm_config_show
+#
+# Every motor is 1.8 deg (200 full steps/rev). steps_per_unit is COMPUTED from microsteps and
+# transmission (see arm_config/__init__.py); an optional `steps_per_unit:` on a joint
+# overrides it with a value measured on the real arm.
+#
+# joints: keyed by board name, in the board's order (THETA Z R YAW PITCH FOCUS; arm_bridge's
+# protocol.JOINTS). Per joint:
+#   urdf_name     joint name in camera_arm_v2.urdf and on /joint_states. FOCUS (the lens focus
+#                 ring) isn't in the URDF; camera_path_ik sends it as "Focus".
+#   kind          revolute (rad) | prismatic (m) | focus (rad of the lens's focus ring, not
+#                 the motor shaft)
+#   continuous    true: no angle limits (URDF type continuous, IK unlimited, the board gets
+#                 +/-WIDE_STEPS). min/max are kept for when it is turned off.
+#   min, max      soft limits, rad or m (the board gets them in steps). FOCUS has none here:
+#                 0 .. radians(lens.yaml throw_deg).
+#   home          joint position the board calls step 0, rad or m. For now (no homing yet)
+#                 this is the rest position the arm is placed in by hand before "Set home
+#                 here" (D-27). Once homing exists it becomes each gate's position.
+#   max_velocity  rad/s or m/s; paths faster than this are refused. Also the URDF velocity.
+#   max_accel     rad/s^2 or m/s^2; times the move to a path's start, and limits live
+#                 jogging's acceleration
+#   jog_velocity  rad/s or m/s; live jogging's speed cap (docs/controller_jog_plan.md,
+#                 section 7). Full stick: x/y at R's cap, Z at Z's, pan at Yaw's, tilt at
+#                 Pitch's, focus at Focus's; any joint that would pass its cap slows the
+#                 whole motion. Yaw's must cover Theta's (heading lock) plus panning.
+#   microsteps    every driver on the joint uses it (D-12)
+#   transmission  {reduction: k} | {motor_teeth: a, joint_teeth: b} (rad) |
+#                 {belt_pitch_mm: p, pulley_teeth: n} (m)
+#   drivers       Octopus slot (Driver n), TMC5160 or TMC2209, run current in mA RMS, and
+#                 invert_dir. Every driver on a joint gets the same current (D-12). The first
+#                 driver's slot carries the joint's endstop.
+#
+# TEMPORARY: THETA, YAW and PITCH are continuous for testing.
+
+full_steps_per_rev: 200
+lens: lens.yaml                  # same directory
+
+joints:
+  THETA:
+    # StepperOnline 23HS22-2804S NEMA 23, 1.26 N*m (178 oz-in), 2.8 A rated, 0.9 ohm, 2.5 mH.
+    # 2000 mA = 71% of rated. Driver7's DIR pin is PA14, the SWD clock: once the firmware
+    # runs, flash over SWD with "connect under reset" (or use USB DFU).
+    # 20-tooth motor gear on a 360-tooth ring (18:1, measured 2026-11-14). 8 microsteps
+    # (2026-11-14): the 18:1 gear makes steps fine anyway, and it doubles the speed cap.
+    # max_velocity: UNDER REVIEW (the board's 40000 steps/s cap is 8.73 rad/s).
+    urdf_name: Theta
+    kind: revolute
+    continuous: true             # TEMPORARY
+    min: -3.14
+    max: 3.14
+    home: 0.0
+    max_velocity: 7.9
+    max_accel: 2.0
+    jog_velocity: 0.5
+    microsteps: 8
+    transmission: {motor_teeth: 20, joint_teeth: 360}
+    drivers:
+      - {name: THETA, slot: 7, type: TMC5160, run_current_ma: 2000, invert_dir: false}
+  Z:
+    # RatRig / LDO 57STH86-3004A NEMA 23, 345 oz-in, 3.0 A rated (the 5160's 0.075 ohm sense
+    # resistor tops out near 2.4 A RMS). Two motors, one driver each. GT2 belt, 20-tooth
+    # pulley is a GUESS.
+    # home 0.0 = the URDF's zero pose (the IK preview's starting pose). Was -0.3, the bottom
+    # of the range (D-27), but -0.3 is not reachable: it puts the camera ~9 cm below the
+    # base. min is still -0.3 until the real lowest Z is measured.
+    urdf_name: Z
+    kind: prismatic
+    continuous: false
+    min: -0.3
+    max: 0.45
+    home: 0.0
+    max_velocity: 0.45
+    max_accel: 0.3
+    jog_velocity: 0.1
+    microsteps: 16
+    transmission: {belt_pitch_mm: 2.0, pulley_teeth: 20}   # GUESS
+    drivers:                     # Z1 first: Z's endstop is on Z1's slot
+      - {name: Z1, slot: 6, type: TMC5160, run_current_ma: 2000, invert_dir: false}
+      - {name: Z2, slot: 5, type: TMC5160, run_current_ma: 2000, invert_dir: false}
+  R:
+    # Lin Engineering X5718-077-20 NEMA 23, 467 oz-in, 2.0 A rated, 2.3 ohm, bipolar 4-lead.
+    # 1500 mA = 75% of rated. Same belt GUESS as Z. Rests fully retracted (D-27).
+    urdf_name: R
+    kind: prismatic
+    continuous: false
+    min: 0.0
+    max: 0.39
+    home: 0.0
+    max_velocity: 0.45
+    max_accel: 0.3
+    jog_velocity: 0.1
+    microsteps: 16
+    transmission: {belt_pitch_mm: 2.0, pulley_teeth: 20}   # GUESS
+    drivers:
+      - {name: R, slot: 4, type: TMC5160, run_current_ma: 1500, invert_dir: false}
+  YAW:
+    # 17HS4401 NEMA 17, 40 N*cm, 1.5 A rated. From the CAD + McMaster parts (2026-11-07):
+    # GT3 277-tooth ring on the gimbal, 3MGT 20-tooth motor pulley (McMaster 3764N128).
+    # max_velocity: just under the board's 40000 steps/s cap (5.15 rad/s).
+    urdf_name: Yaw
+    kind: revolute
+    continuous: true             # TEMPORARY
+    min: -3.14
+    max: 3.14
+    home: 0.0
+    max_velocity: 5.0
+    max_accel: 4.0
+    jog_velocity: 1.0
+    microsteps: 16
+    transmission: {motor_teeth: 20, joint_teeth: 277}
+    drivers:
+      - {name: YAW, slot: 3, type: TMC2209, run_current_ma: 1100, invert_dir: false}
+  PITCH:
+    # 17HS4401 NEMA 17s, 1.5 A rated. GT2 120-tooth pulleys on the pitch shaft (McMaster
+    # 3764N123 size), 2MGT 16-tooth motor pulleys (McMaster 3684N11). The CAD has TWO pitch
+    # motors, one per side, but this is one driver: if both are wired to it in parallel, each
+    # gets only half of this current. max_velocity: under the 40000 steps/s cap (9.5).
+    urdf_name: Pitch
+    kind: revolute
+    continuous: true             # TEMPORARY
+    min: -1.57
+    max: 1.57
+    home: 0.0
+    max_velocity: 9.0
+    max_accel: 4.0
+    jog_velocity: 0.5
+    microsteps: 16
+    transmission: {motor_teeth: 16, joint_teeth: 120}
+    drivers:
+      - {name: PITCH, slot: 1, type: TMC2209, run_current_ma: 1100, invert_dir: false}
+  FOCUS:
+    # Lens focus ring, rad; 0 = the infinity stop, + toward close focus (lens.yaml).
+    # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A
+    # rated, 4.5 ohm, 6.5 mH. NOTE: 1000 mA is ABOVE that rating; kept as decided.
+    # 0.8 module 60-tooth brass gear on the motor (McMaster 2664N467). Lens gear ~108 teeth is
+    # ESTIMATED from the CAD (lens modeled without teeth): count the teeth on the real lens.
+    # The whole 300 deg throw is 1.5 motor turns, and ends in hard stops on the lens.
+    # No optical switch: focus homes into the infinity stop by stall detection (D-36). Its
+    # slot keeps the DIAG jumper, so STOP_n reads the driver's stall output: moving FOCUS to
+    # another slot also means moving that jumper.
+    # Flip invert_dir if + steps turn the ring toward infinity instead of close focus.
+    urdf_name: Focus
+    kind: focus
+    continuous: false
+    limits_from_lens: true       # min = 0, max = radians(lens throw_deg)
+    home: 0.0
+    max_velocity: 3.0
+    max_accel: 10.0
+    jog_velocity: 0.87
+    microsteps: 16
+    transmission: {motor_teeth: 60, joint_teeth: 108}      # lens gear ESTIMATED
+    drivers:
+      - {name: FOCUS, slot: 2, type: TMC2209, run_current_ma: 1000, invert_dir: false}

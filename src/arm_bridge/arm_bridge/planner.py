@@ -4,9 +4,9 @@ No ROS and no serial port here, so it can be tested on its own.
 """
 
 import math
-from dataclasses import dataclass
 
-import yaml
+import arm_config
+from arm_config import ArmConfig, JointConfig  # noqa: F401  (re-exported)
 
 from arm_bridge.protocol import JOINTS, MAX_SEGMENT_US
 
@@ -19,72 +19,17 @@ class PlanError(Exception):
     """The path can't be run; the message says why, for the user."""
 
 
-@dataclass
-class JointConfig:
-    name: str              # board name (protocol.JOINTS)
-    urdf_name: str
-    steps_per_unit: float
-    home: float            # joint position at step 0, rad or m
-    min: float
-    max: float
-    max_velocity: float
-    max_accel: float
-    microsteps: int = 16   # must match the sketch; steps_per_unit already includes it
-    jog_velocity: float = 0.0   # live jogging's speed cap (0: this joint can't jog)
-
-    @property
-    def unit(self):
-        return 'm' if self.name in ('Z', 'R') else 'rad'
-
-    def to_steps(self, value):
-        return round((value - self.home) * self.steps_per_unit)
-
-    def to_units(self, steps):
-        return self.home + steps / self.steps_per_unit
-
-    def step_limits(self):
-        lo, hi = sorted((self.to_steps(self.min), self.to_steps(self.max)))
-        return lo, hi
-
-    def max_rate(self):
-        """Top speed for the board, steps/s: a margin over max_velocity, because rounding
-        positions to whole steps makes short segments look slightly faster."""
-        return math.ceil(self.max_velocity * abs(self.steps_per_unit) * 1.1 + 100)
+def load_config(path=None):
+    """arm_config's arm.yaml (or `path`), checked against the protocol's joint order."""
+    return arm_config.load(path, board_joints=JOINTS)
 
 
-class ArmConfig:
-
-    def __init__(self, joints):
-        names = tuple(j.name for j in joints)
-        if names != JOINTS:
-            raise ValueError(f'joints must be listed in the order {JOINTS}, got {names}')
-        self.joints = joints
-
-    @classmethod
-    def load(cls, path):
-        with open(path) as f:
-            data = yaml.safe_load(f)
-        kind = {'name': str, 'urdf_name': str, 'microsteps': int}
-        return cls([JointConfig(**{k: kind.get(k, float)(v)
-                                   for k, v in j.items()}) for j in data['joints']])
-
-    @property
-    def urdf_names(self):
-        return [j.urdf_name for j in self.joints]
-
-    def to_steps(self, values):
-        return [j.to_steps(v) for j, v in zip(self.joints, values)]
-
-    def to_units(self, steps):
-        return [j.to_units(s) for j, s in zip(self.joints, steps)]
-
-    def reorder(self, names, positions):
-        """Positions given for `names` (URDF names, any order) -> board order."""
-        index = {n: i for i, n in enumerate(names)}
-        missing = [n for n in self.urdf_names if n not in index]
-        if missing:
-            raise PlanError(f'path has no position for {", ".join(missing)}')
-        return [positions[index[n]] for n in self.urdf_names]
+def reorder(config, names, positions):
+    """Positions given for `names` (URDF names, any order) -> board order."""
+    try:
+        return config.reorder(names, positions)
+    except KeyError as e:
+        raise PlanError(f'path has no position for {e.args[0]}') from None
 
 
 def _check_limits(config, q, where):

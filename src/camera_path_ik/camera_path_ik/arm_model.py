@@ -217,11 +217,11 @@ def _check_joint_types(chain):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print('usage: describe_arm path/to/arm.urdf')
+    if len(argv) > 1:
+        print('usage: describe_arm [path/to/arm.urdf or .urdf.xacro]  (default: the arm)')
         return 1
-    with open(argv[0]) as f:
-        model = ArmModel.from_urdf(f.read())
+    from arm_description_v2 import load_urdf
+    model = ArmModel.from_urdf(load_urdf(argv[0] if argv else None))
     print(model.describe())
     return 0
 

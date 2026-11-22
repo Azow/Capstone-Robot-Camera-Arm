@@ -3,8 +3,9 @@
 Put the focus ring on one of its hard stops by hand and call that zero, then let the board
 turn it toward the other stop until StallGuard trips (the firmware's bench-build STALLSEEK
 command). The distance from zero to where it stalled is the ring's whole throw in motor
-steps, measured. arm.yaml predicts it: (max - min) x steps_per_unit, 300 deg x 916.73 = 4800
-steps. If they match, the gear ratio (and the guessed lens tooth count) is right.
+steps, measured. arm.yaml (arm_config) predicts it: (max - min) x steps_per_unit,
+300 deg x 916.73 = 4800 steps. If they match, the gear ratio (and the guessed lens tooth
+count) is right.
 
 This module is the arithmetic and the files; Bench runs the command and the window shows it.
 """
@@ -14,19 +15,18 @@ import math
 import os
 
 JOINT = 'FOCUS'
-MOTOR_GEAR_TEETH = 60     # 0.8 module brass gear on the motor (arm.yaml FOCUS comment)
-MOTOR_STEPS_PER_REV = 200 * 16   # FOCUS's 1.8 deg motor at 16 microsteps (the sketch)
 STALL_RESULT = 'stall'
 LIMIT_RESULT = 'limit'
 ABORTED_RESULT = 'aborted'
 
-# Defaults for the window. Current: about 40% of the 450 mA run current, so a stall can't
-# hurt the lens's stop or the gears.
+# Defaults for the window. Current: well under FOCUS's run current, so a stall can't hurt the
+# lens's stop or the gears.
 DEFAULT_SPEED = 30.0          # ring deg/s
 DEFAULT_SGTHRS = 30
 DEFAULT_CURRENT = 180         # mA
+# The board reports these two in HELLO (Bench.min_stall_current, Bench.max_spin_rate); these
+# are the values for a board that doesn't (the protocol v2 sketch).
 MIN_CURRENT = 50              # mA, the firmware's minimum
-RUN_CURRENT = 450             # mA, FOCUS's run current in the sketch: the most a seek may use
 MAX_RATE = 20000              # steps/s, the firmware's kMaxSpinRate
 TRAVEL_MARGIN = 1.2           # default max travel: this times the predicted span
 
@@ -49,7 +49,17 @@ def parse_sample(line):
 
 def throw(joint):
     """The ring's whole throw, rad: arm.yaml's max - min (the lens's 300 deg)."""
-    return joint.max - joint.min
+    return joint.limit_max - joint.limit_min
+
+
+def run_current(joint):
+    """mA, FOCUS's run current in arm.yaml: the most a seek may use."""
+    return joint.run_current_ma
+
+
+def motor_gear_teeth(joint):
+    """The motor gear's teeth, from arm.yaml's FOCUS transmission."""
+    return joint.transmission['motor_teeth']
 
 
 def predicted_span(joint):
@@ -68,13 +78,13 @@ def steps_to_deg(joint, steps):
 def compare(joint, span_steps):
     """What a measured span says about arm.yaml: error and the implied numbers."""
     predicted = predicted_span(joint)
-    ratio = span_steps / (MOTOR_STEPS_PER_REV * throw(joint) / (2 * math.pi))
+    ratio = span_steps / (joint.motor_steps_per_rev * throw(joint) / (2 * math.pi))
     return {
         'span_steps': span_steps,
         'predicted_steps': round(predicted),
         'error_pct': 100.0 * (span_steps - predicted) / predicted,
         'implied_steps_per_unit': span_steps / throw(joint),
-        'implied_lens_teeth': MOTOR_GEAR_TEETH * ratio,
+        'implied_lens_teeth': motor_gear_teeth(joint) * ratio,
     }
 
 

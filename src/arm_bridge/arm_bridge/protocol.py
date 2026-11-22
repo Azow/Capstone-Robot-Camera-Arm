@@ -1,4 +1,4 @@
-"""The serial protocol between arm_bridge and the board, v2.
+"""The serial protocol between arm_bridge and the board, v3 (v2 still understood).
 
 The spec is section 4 of docs/control_system_decisions.md; this module and the
 firmware must both follow it. Only formatting and parsing live here: no serial
@@ -7,7 +7,10 @@ port, no timing, so the bridge and the fake board share it.
 
 from dataclasses import dataclass, field
 
-PROTOCOL_VERSION = 2   # v2 added FOCUS, the lens focus motor
+PROTOCOL_VERSION = 3   # v2 added FOCUS; v3 the driver table from the PC (DRIVER, COMMIT)
+# What arm_bridge can talk to. 2 is firmware/arm_firmware (driver table compiled in): the
+# bridge skips DRIVER/COMMIT. 3 is firmware/arm_firmware_v3.
+SUPPORTED_PROTOCOLS = (2, 3)
 
 # Board joint order. Every position list on the wire is in this order.
 JOINTS = ('THETA', 'Z', 'R', 'YAW', 'PITCH', 'FOCUS')
@@ -15,6 +18,11 @@ JOINTS = ('THETA', 'Z', 'R', 'YAW', 'PITCH', 'FOCUS')
 MAX_LINE = 120
 MIN_SEGMENT_US = 1000
 MAX_SEGMENT_US = 1000000
+
+# The board's caps. v3 reports them all in HELLO; these are the v2 sketch's values, for the
+# ones it doesn't report.
+V2_CAPS = {'queue': 64, 'max_rate': 40000, 'max_spin_rate': 20000, 'watchdog_ms': 250,
+           'min_seg_us': MIN_SEGMENT_US, 'max_seg_us': MAX_SEGMENT_US, 'min_stall_ma': 50}
 
 # Board states.
 IDLE = 'IDLE'
@@ -34,6 +42,7 @@ QUEUE_FULL = 'QUEUE_FULL'
 OUT_OF_LIMITS = 'OUT_OF_LIMITS'
 TOO_FAST = 'TOO_FAST'
 NOT_IMPLEMENTED = 'NOT_IMPLEMENTED'
+NOT_CONFIGURED = 'NOT_CONFIGURED'   # v3: no driver table committed yet
 
 # Events.
 DONE = 'DONE'

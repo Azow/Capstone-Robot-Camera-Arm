@@ -4,6 +4,7 @@ import math
 
 import rclpy
 from camera_path_interfaces.msg import PathTable
+import camera_path_topics as topics
 from geometry_msgs.msg import Point
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -12,8 +13,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from camera_path_editor.sampling import DEFAULT_PERIOD, sample_timed
 
-TABLE_TOPIC = '/camera_path/table'
-MARKER_TOPIC = '/camera_path/markers'
+TABLE_TOPIC = topics.TABLE
+MARKER_TOPIC = topics.MARKERS
 
 SPHERE_DIAMETER = 0.03
 LABEL_HEIGHT = 0.03

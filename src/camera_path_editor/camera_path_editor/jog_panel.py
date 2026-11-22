@@ -13,6 +13,7 @@ and linear ones (Z, R) in millimetres; arm_bridge works in rad and m.
 import math
 
 from camera_path_interfaces.srv import MoveJoint
+import camera_path_topics as topics
 from python_qt_binding.QtCore import Qt
 from python_qt_binding.QtGui import QColor, QFont, QKeySequence, QPalette
 from python_qt_binding.QtWidgets import (
@@ -21,8 +22,8 @@ from python_qt_binding.QtWidgets import (
 )
 from std_srvs.srv import Trigger
 
-MOVE_JOINT_SERVICE = '/arm/move_joint'
-STOP_SERVICE = '/arm/stop'
+MOVE_JOINT_SERVICE = topics.ARM_MOVE_JOINT
+STOP_SERVICE = topics.ARM_STOP
 LINEAR_JOINTS = ('Z', 'R')
 # Speed dropdown: fraction of each joint's max speed and acceleration.
 SPEEDS = (('10%', 0.1), ('25%', 0.25), ('50%', 0.5), ('100%', 1.0))

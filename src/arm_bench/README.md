@@ -75,7 +75,7 @@ motor steps.
    right in the sketch; check which way it really turns.
 3. Set **speed** (ring °/s; the steps/s are shown), **stall threshold** (SGTHRS 0..255; it
    trips when SG_RESULT ≤ 2 × threshold), **current** (mA; low keeps a stall gentle on the
-   lens, default 180 of the 450 run current) and **max travel** (it stops there if nothing
+   lens, default 180 mA, at most FOCUS's run current in arm_config) and **max travel** (it stops there if nothing
    trips; default 1.2 × the predicted throw).
 4. **Start seek**. The graph shows StallGuard live; the dashed line is the trip level and
    the shaded start is the 100 ms the firmware ignores. It stops on a stall, at max travel,

@@ -8,6 +8,7 @@
   <license>Apache-2.0</license>
 
   <exec_depend>arm_bridge</exec_depend>
+  <exec_depend>arm_config</exec_depend>
   <exec_depend>python_qt_binding</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>python3-serial</exec_depend>

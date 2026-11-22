@@ -12,6 +12,10 @@ Run it, then point arm_bridge's `port` parameter at the link it prints:
     ros2 run arm_bridge fake_board --link /tmp/fake_octopus
 
 It can also be driven by hand: `picocom /tmp/fake_octopus`, then type `HELLO`.
+
+It speaks protocol v3 (firmware/arm_firmware_v3) by default: nothing moves until a driver
+table is committed (DRIVER ..., COMMIT n). `--proto 2` pretends to be firmware/arm_firmware
+(driver table compiled in).
 """
 
 import argparse
@@ -26,14 +30,16 @@ from collections import deque
 
 from arm_bridge import protocol as p
 
-FIRMWARE = 'fake-0.3'
+FIRMWARE = {2: 'fake-0.5', 3: 'fake-0.6'}   # in step with the real sketches' versions
 
 # The pretend lens for STALLSEEK: the ring's two hard stops are this many steps apart, a
-# little short of what arm.yaml predicts (300 deg x 916.73 = 4800), so the test has something
+# little short of what arm_config's arm.yaml predicts (300 deg x 916.73 = 4800), so the test
+# has something
 # to find. The ring starts at the close-focus stop (FAKE_LENS_SPAN), where you'd put it by hand.
 FAKE_LENS_SPAN = 4650
 FOCUS = p.JOINTS.index('FOCUS')
-FOCUS_RUN_CURRENT = 450          # mA, the sketch's FOCUS run current
+V2_FOCUS_RUN_CURRENT = 1000     # mA, FOCUS's current compiled into the v2 sketch
+MAX_CURRENT = {'5160': 2400, '2209': 1750}   # mA, as the v3 sketch's COMMIT checks
 STALL_IGNORE = 0.1               # s, as the sketch
 STALL_SAMPLE = 0.025             # s
 
@@ -42,7 +48,10 @@ class BoardSim:
     """The board's logic, with time passed in, so tests can run it without waiting."""
 
     def __init__(self, queue_size=64, max_rate=40000, watchdog=0.25, ramp_time=0.1,
-                 home_time=2.0):
+                 home_time=2.0, proto=p.PROTOCOL_VERSION):
+        self.proto = proto
+        self.pending = []                    # DRIVER rows since HELLO or COMMIT (v3)
+        self.drivers = None if proto >= 3 else []   # the committed table: (name, joint, ...)
         self.queue_size = queue_size
         self.max_rate = max_rate
         self.watchdog = watchdog
@@ -106,10 +115,59 @@ class BoardSim:
         self.limits = {}
         if self.state != p.FAULT:
             self.state = p.IDLE
-        return {'proto': p.PROTOCOL_VERSION, 'fw': FIRMWARE, 'queue': self.queue_size,
-                'max_rate': self.max_rate}
+        values = {'proto': self.proto, 'fw': FIRMWARE[self.proto], 'queue': self.queue_size,
+                  'max_rate': self.max_rate}
+        if self.proto >= 3:
+            self.pending = []    # an uncommitted table; a committed one stays
+            values.update(max_spin_rate=20000, watchdog_ms=round(self.watchdog * 1000),
+                          min_seg_us=p.MIN_SEGMENT_US, max_seg_us=p.MAX_SEGMENT_US,
+                          min_stall_ma=50, configured=int(self.configured),
+                          joints=','.join(p.JOINTS))
+        return values
+
+    def _cmd_driver(self, args, now, out):
+        if self.proto < 3:
+            return self._cmd_unknown(args, now, out)
+        self._need_state(p.IDLE, p.FAULT)
+        usage = 'DRIVER <name> <joint> <slot> <5160|2209> <invert 0|1> <current_ma> <usteps>'
+        if len(args) != 7 or args[1].upper() not in p.JOINTS:
+            raise _Refused(p.BAD_ARGS, usage)
+        name, joint, kind = args[0].upper(), args[1].upper(), args[3].upper().replace('TMC', '')
+        slot, invert, current, microsteps = _ints([args[2]] + args[4:])
+        if not (0 < len(name) < 8 and name.isalnum()):
+            raise _Refused(p.BAD_ARGS, 'name: 1..7 letters or digits')
+        if kind not in MAX_CURRENT:
+            raise _Refused(p.BAD_ARGS, 'type: 5160 or 2209')
+        if not 0 <= slot <= 7 or invert not in (0, 1):
+            raise _Refused(p.BAD_ARGS, 'slot 0..7, invert 0 or 1')
+        if not 50 <= current <= MAX_CURRENT[kind]:
+            raise _Refused(p.BAD_ARGS, f'current 50..{MAX_CURRENT[kind]} mA for this driver')
+        if not (1 <= microsteps <= 256 and microsteps & (microsteps - 1) == 0):
+            raise _Refused(p.BAD_ARGS, 'microsteps: a power of two 1..256')
+        if len(self.pending) == 8:
+            raise _Refused(p.BAD_ARGS, 'at most 8 drivers; HELLO starts a new table')
+        self.pending.append((name, joint, slot, kind, invert, current, microsteps))
+
+    def _cmd_commit(self, args, now, out):
+        if self.proto < 3:
+            return self._cmd_unknown(args, now, out)
+        self._need_state(p.IDLE, p.FAULT)
+        if len(args) != 1:
+            raise _Refused(p.BAD_ARGS, 'COMMIT <driver count>')
+        (count,) = _ints(args)
+        table, self.pending = self.pending, []
+        if count != len(table):
+            raise _Refused(p.BAD_ARGS, f'count {count}, but {len(table)} DRIVER lines since HELLO')
+        problem = _check_table(table)
+        if problem:
+            raise _Refused(p.BAD_ARGS, problem)
+        if self.configured and table != self.drivers:
+            raise _Refused(p.BAD_STATE, 'driver table differs; reset the board')
+        self.drivers = table
+        return {'drivers': len(table)}
 
     def _cmd_limits(self, args, now, out):
+        self._need_configured()
         self._need_state(p.IDLE, p.FAULT)
         if len(args) != 4 or args[0].upper() not in p.JOINTS:
             raise _Refused(p.BAD_ARGS, 'LIMITS <joint> <min> <max> <max_rate>')
@@ -119,6 +177,7 @@ class BoardSim:
         self.limits[p.JOINTS.index(args[0].upper())] = (lo, hi, rate)
 
     def _cmd_enable(self, args, now, out):
+        self._need_configured()
         self._need_state(p.IDLE, p.FAULT)
         self._switch(args, True, 'ENABLE')
 
@@ -138,6 +197,7 @@ class BoardSim:
         self.enabled = any(self.power)
 
     def _cmd_home(self, args, now, out):
+        self._need_configured()
         self._need_state(p.IDLE)
         if not self.enabled:
             raise _Refused(p.DISABLED, 'drivers are off')
@@ -146,6 +206,7 @@ class BoardSim:
         self.home_move = (list(self.pos), now)
 
     def _cmd_setpos(self, args, now, out):
+        self._need_configured()
         self._need_state(p.IDLE)
         if len(args) != len(p.JOINTS):
             raise _Refused(p.BAD_ARGS, f'SETPOS <{len(p.JOINTS)} positions>')
@@ -154,6 +215,7 @@ class BoardSim:
         self.homed = True
 
     def _cmd_seg(self, args, now, out):
+        self._need_configured()
         self._need_state(p.IDLE, p.RUNNING)
         self._need_ready()
         if len(args) != 1 + len(p.JOINTS):
@@ -176,6 +238,7 @@ class BoardSim:
         self.queue.append((self._seq, dur_us / 1e6, targets))
 
     def _cmd_go(self, args, now, out):
+        self._need_configured()
         self._need_state(p.IDLE, p.RUNNING)
         self._need_ready()
         if self.state == p.IDLE:
@@ -201,7 +264,9 @@ class BoardSim:
         # STOPPING: already ramping, it reports when still. FAULT: nothing moves.
 
     def _cmd_status(self, args, now, out):
-        return {'state': self.state, 'homed': int(self.homed), 'enabled': int(self.enabled),
+        configured = {'configured': int(self.configured)} if self.proto >= 3 else {}
+        return {'state': self.state, **configured,
+                'homed': int(self.homed), 'enabled': int(self.enabled),
                 'limits': int(self._has_limits()),
                 'pos': p.format_positions(round(v) for v in self.pos),
                 'seg': self.segment[0] if self.segment else 0,
@@ -218,6 +283,8 @@ class BoardSim:
         usage = 'STALLSEEK FOCUS <steps> <rate> <sgthrs> <current_ma>'
         if self.state != p.IDLE:
             return [p.format_err(seq, p.BAD_CMD, q, 'unknown command, or not allowed while moving')]
+        if not self.configured:
+            return [p.format_err(seq, p.NOT_CONFIGURED, q, 'send the driver table first')]
         if len(args) != 5 or args[0].upper() != 'FOCUS':
             return [p.format_err(seq, p.BAD_ARGS, q, f'{usage} (FOCUS only)')]
         try:
@@ -225,7 +292,7 @@ class BoardSim:
         except ValueError:
             return [p.format_err(seq, p.BAD_ARGS, q, usage)]
         if (steps == 0 or not 0 < rate <= 20000 or not 0 <= sgthrs <= 255
-                or not 50 <= current <= FOCUS_RUN_CURRENT):
+                or not 50 <= current <= self.focus_run_current()):
             return [p.format_err(seq, p.BAD_ARGS, q, 'bad steps, rate, sgthrs or current')]
         if not self.power[FOCUS]:
             return [p.format_err(seq, p.DISABLED, q, 'ENABLE first')]
@@ -239,7 +306,8 @@ class BoardSim:
         speed), near 0 pushing on a stop."""
         if at_stop:
             return random.randint(0, 12)
-        free = 120 + 0.25 * min(s['rate'], 1200) + 80 * (1 - s['current'] / FOCUS_RUN_CURRENT)
+        full = self.focus_run_current()
+        free = 120 + 0.25 * min(s['rate'], 1200) + 80 * (1 - s['current'] / full)
         return max(0, min(510, round(free + random.gauss(0, 18)
                                      + 15 * math.sin(self.lens / 120))))
 
@@ -276,6 +344,21 @@ class BoardSim:
                             t_ms=round((now - s['t0']) * 1000), sg_min=s['sg_min'])]
 
     # ----- checks ------------------------------------------------------------
+
+    @property
+    def configured(self):
+        return self.drivers is not None
+
+    def _need_configured(self):
+        if not self.configured:
+            raise _Refused(p.NOT_CONFIGURED, 'send the driver table (DRIVER ..., COMMIT) first')
+
+    def focus_run_current(self):
+        """mA: the committed table's FOCUS current, or the v2 sketch's."""
+        for row in self.drivers or ():
+            if row[1] == 'FOCUS':
+                return row[5]
+        return V2_FOCUS_RUN_CURRENT
 
     def _need_state(self, *states):
         if self.state not in states:
@@ -399,6 +482,22 @@ class _Refused(Exception):
         self.message = message
 
 
+def _check_table(table):
+    """The v3 sketch's COMMIT rules: '' if the table is fine, else what's wrong."""
+    for i, a in enumerate(table):
+        for b in table[:i]:
+            if a[2] == b[2]:
+                return f'{b[0]} and {a[0]} both on slot {a[2]}'
+            if a[0] == b[0]:
+                return f'two drivers named {a[0]}'
+            if a[1] == b[1] and (a[5], a[6]) != (b[5], b[6]):
+                return f'{b[0]} and {a[0]}: same current and microsteps on one joint'
+    for joint in p.JOINTS:
+        if not any(row[1] == joint for row in table):
+            return f'{joint} has no driver'
+    return ''
+
+
 def _ints(args):
     try:
         return [int(a) for a in args]
@@ -442,10 +541,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--link', default='/tmp/fake_octopus',
                         help='path of the symlink to the fake serial port')
+    parser.add_argument('--proto', type=int, choices=p.SUPPORTED_PROTOCOLS,
+                        default=p.PROTOCOL_VERSION,
+                        help='protocol to speak: 3 (arm_firmware_v3, default) or 2 (arm_firmware)')
     # Launched as a ROS node it also gets --ros-args ...; ignore those.
     args, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
     try:
-        serve(args.link)
+        serve(args.link, BoardSim(proto=args.proto))
     except KeyboardInterrupt:
         pass
 

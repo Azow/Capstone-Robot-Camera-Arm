@@ -10,7 +10,7 @@ from camera_path_ik.kinematics import Chain
 
 from arms import FULL_PITCH_ARM, REAL_URDF, sample_limits, TEST_ARM, THROUGH_AXIS_ARM
 
-needs_real_urdf = pytest.mark.skipif(not REAL_URDF.exists(),
+needs_real_urdf = pytest.mark.skipif(REAL_URDF is None,
                                      reason='arm_description_v2 URDF not found')
 
 
@@ -50,12 +50,12 @@ def test_round_trip_through_axis_arm():
 
 @needs_real_urdf
 def test_round_trip_on_real_urdf():
-    _round_trip(REAL_URDF.read_text())
+    _round_trip(REAL_URDF)
 
 
 @needs_real_urdf
 def test_path_moves_joints_smoothly():
-    solver = _solver(REAL_URDF.read_text())
+    solver = _solver(REAL_URDF)
     start, end = np.array([-0.2, 0.05, 0.1]), np.array([0.05, -0.2, 0.05])
     cameras = [start + u * (end - start) for u in np.linspace(0, 1, 101)]
     focuses = [np.array([0.3, 0.3, 0.0])] * len(cameras)
@@ -162,7 +162,7 @@ def test_path_stops_at_first_unreachable_point():
 def test_paths_never_leave_the_joint_limits():
     # Random waypoints, many out of reach: whatever the solver hands back to play
     # must be inside every URDF limit, never clamped past one or wrapped around.
-    solver = _solver(REAL_URDF.read_text())
+    solver = _solver(REAL_URDF)
     m = solver.model
     rng = np.random.default_rng(2)
     for _ in range(200):
@@ -177,7 +177,7 @@ def test_paths_never_leave_the_joint_limits():
 
 @needs_real_urdf
 def test_numeric_solver_never_reaches_a_point_closed_form_rejects():
-    urdf = REAL_URDF.read_text()
+    urdf = REAL_URDF
     chain = Chain.from_urdf(urdf)
     solver = _solver(urdf)
     rng = np.random.default_rng(3)

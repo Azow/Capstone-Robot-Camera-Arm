@@ -25,7 +25,7 @@ point before it, and a PathIkStatus says which point and why. The editor
 panel shows that in its IK column; RViz only shows the arm and the paths.
 
 Focus: at every point the camera-to-focus-point distance goes through the lens
-model (lens.py, config/lens.yaml) to get the focus ring angle. It is sent as
+model (lens.py, arm_config's config/lens.yaml) to get the focus ring angle. It is sent as
 one more joint, `Focus` (rad, 0 at the infinity stop), on /joint_states and in
 the trajectory, so arm_bridge drives the focus motor with the rest. The URDF
 has no Focus joint; robot_state_publisher ignores it. A text label at the
@@ -35,14 +35,15 @@ points closer than the lens's minimum focus are clamped and logged.
 
 import bisect
 import math
-import os
 import time
 
+import arm_config
+from arm_description_v2 import load_urdf
 import rclpy
-from ament_index_python.packages import get_package_share_directory
 from builtin_interfaces.msg import Duration
 from camera_path_editor.sampling import DEFAULT_PERIOD, sample_timed
 from camera_path_interfaces.msg import PathIkStatus, PathTable, PlaybackState
+import camera_path_topics as topics
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -56,14 +57,14 @@ from camera_path_ik.arm_model import ArmModel, THETA, YAW
 from camera_path_ik.ik import IkSolver
 from camera_path_ik.lens import LensModel
 
-TABLE_TOPIC = '/camera_path/table'
-STATUS_TOPIC = '/camera_path/ik_status'
-JOINT_TOPIC = '/joint_states'
-PLAYBACK_TOPIC = '/camera_path/playback'
-SEEK_TOPIC = '/camera_path/seek'
-SET_PLAYING_SERVICE = '/camera_path/set_playing'
-TRAJECTORY_TOPIC = '/camera_path/trajectory'
-FOCUS_LABEL_TOPIC = '/camera_path/focus_label'
+TABLE_TOPIC = topics.TABLE
+STATUS_TOPIC = topics.IK_STATUS
+JOINT_TOPIC = topics.JOINT_STATES
+PLAYBACK_TOPIC = topics.PLAYBACK
+SEEK_TOPIC = topics.SEEK
+SET_PLAYING_SERVICE = topics.SET_PLAYING
+TRAJECTORY_TOPIC = topics.TRAJECTORY
+FOCUS_LABEL_TOPIC = topics.FOCUS_LABEL
 
 FOCUS_JOINT = 'Focus'   # the focus ring, appended after the arm's joints
 FOCUS_LABEL_LIFT = 0.06  # m; the label floats this far above the camera point
@@ -77,13 +78,8 @@ LATCHED_QOS = QoSProfile(
 )
 
 
-def _default_urdf_path():
-    return os.path.join(get_package_share_directory('arm_description_v2'),
-                        'urdf', 'camera_arm_v2.urdf')
-
-
 def _default_lens_path():
-    return os.path.join(get_package_share_directory('camera_path_ik'), 'config', 'lens.yaml')
+    return arm_config.lens_path()
 
 
 class IkNode(Node):
@@ -102,13 +98,14 @@ class IkNode(Node):
         self.declare_parameter('lens_config', '')
         self.declare_parameter('frame_id', 'base_link')
 
-        urdf_path = self.get_parameter('urdf_path').value or _default_urdf_path()
-        with open(urdf_path) as f:
-            model = ArmModel.from_urdf(f.read())
+        # '' = arm_description_v2's xacro, rendered with arm_config's limits.
+        urdf_path = self.get_parameter('urdf_path').value
+        model = ArmModel.from_urdf(load_urdf(urdf_path))
         if self.get_parameter('free_spin').value:
             model.remove_limits([THETA, YAW])
         self._solver = IkSolver(model)
-        self.get_logger().info(f'Arm measured from {urdf_path}:\n{model.describe()}')
+        source = urdf_path or 'camera_arm_v2.urdf.xacro'
+        self.get_logger().info(f'Arm measured from {source}:\n{model.describe()}')
         if self.get_parameter('free_spin').value:
             self.get_logger().warn('free_spin is on: Theta and Yaw limits are ignored')
         lens_path = self.get_parameter('lens_config').value or _default_lens_path()

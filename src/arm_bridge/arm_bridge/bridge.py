@@ -69,6 +69,8 @@ class ArmBridge:
         self._jog_request = ((0.0,) * 6, -1e9)   # (values, clock time received)
         self._jog_need_rest = True         # a new jog waits for an all-zero request first
         self._queue_size = 0               # the board's segment queue, from HELLO
+        self.caps = {}                     # the board's caps from HELLO (p.V2_CAPS keys)
+        self.proto = None                  # the board's protocol version
 
     # ----- connection --------------------------------------------------------
 
@@ -81,11 +83,24 @@ class ArmBridge:
         try:
             hello = link.check('HELLO')
             proto = int(hello.values.get('proto', 0))
-            if proto != p.PROTOCOL_VERSION:
-                raise LinkError(f'board speaks protocol {proto}, '
-                                f'arm_bridge speaks {p.PROTOCOL_VERSION}')
-            board_max = int(hello.values.get('max_rate', 0))
-            self._queue_size = int(hello.values.get('queue', 0))
+            if proto not in p.SUPPORTED_PROTOCOLS:
+                raise LinkError(f'board speaks protocol {proto}, arm_bridge speaks '
+                                f'{" or ".join(str(v) for v in p.SUPPORTED_PROTOCOLS)}')
+            self.proto = proto
+            self.caps = _caps(hello.values)
+            for key, want in (('min_seg_us', p.MIN_SEGMENT_US), ('max_seg_us', p.MAX_SEGMENT_US)):
+                if self.caps[key] != want:
+                    raise LinkError(f'board has {key}={self.caps[key]}, the protocol says {want}')
+            joints = hello.values.get('joints')
+            if joints and tuple(joints.split(',')) != p.JOINTS:
+                raise LinkError(f'board joints are {joints}, arm_bridge has {",".join(p.JOINTS)}')
+            board_max = self.caps['max_rate']
+            self._queue_size = self.caps['queue']
+            if proto >= 3:
+                self._send_driver_table(link)
+            else:
+                self.log('The board runs the protocol v2 firmware: its driver table (slots, '
+                         'currents, microsteps) is compiled in, not taken from arm.yaml')
             for j in self.config.joints:
                 lo, hi = j.step_limits()
                 rate = j.max_rate()
@@ -100,6 +115,19 @@ class ArmBridge:
         self.log(f'Connected to the board on {self.port} '
                  f'(firmware {hello.values.get("fw", "?")})')
         self.message = 'Connected'
+
+    def _send_driver_table(self, link):
+        """DRIVER per driver, then COMMIT (protocol v3)."""
+        rows = self.config.driver_rows()
+        for row in rows:
+            link.check('DRIVER', *row)
+        reply = link.request('COMMIT', len(rows))
+        if reply.ok:
+            return
+        if reply.code == p.BAD_STATE:
+            raise LinkError('the board already has a different driver table (arm.yaml changed '
+                            'since it was configured): reset the board')
+        raise LinkError(f'COMMIT refused: {reply.code} {reply.message}'.strip())
 
     def _disconnect(self, reason):
         if self.link:
@@ -468,3 +496,12 @@ class ArmBridge:
             self._say('Stopped')
         else:
             self._say(f'Board fault: {event.values.get("code", "?")}. Clear it and home again.')
+
+
+def _caps(values):
+    """The board's caps from a HELLO reply, as ints; p.V2_CAPS for any it doesn't report."""
+    caps = dict(p.V2_CAPS)
+    for key in caps:
+        if key in values:
+            caps[key] = int(values[key])
+    return caps

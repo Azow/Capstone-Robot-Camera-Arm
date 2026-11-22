@@ -7,26 +7,26 @@ a test in bounds, and speeds can go up to the board's cap. Positions are in moto
 counted from the lower end of the current joint's range (step 0 = the marker).
 """
 
+import copy
 import math
 import os
 import time
 from dataclasses import replace
 
+from arm_config import WIDE_STEPS
 from arm_bridge import protocol as p
 from arm_bridge.bridge import ArmBridge
 from arm_bridge.link import LinkError
 
 from arm_bench import profile, results, stall
 
-BOARD_MAX_RATE = 40000      # steps/s, the firmware's kMaxRate
+BOARD_MAX_RATE = 40000      # steps/s, the firmware's kMaxRate until HELLO says otherwise
 MAX_TEST_RATE = 38000       # steps/s; headroom for rounding to whole steps per segment
-WIDE_STEPS = 200_000_000    # board soft limits, steps either side of 0: effectively none
-FULL_STEPS_PER_REV = 200    # 1.8 deg motors (arm.yaml, firmware)
 
 
 def motor_rev_s(joint, steps_s):
     """Steps/s -> motor shaft rev/s, using the joint's microstep setting (arm.yaml)."""
-    return steps_s / (FULL_STEPS_PER_REV * joint.microsteps)
+    return steps_s / joint.motor_steps_per_rev
 TEST_DONE = 'Test finished'
 DRIVERS_TIMEOUT = 3.0
 SEEK_SLACK = 5.0            # s past a stall seek's longest possible time before giving up
@@ -51,7 +51,7 @@ def display_to_steps(joint, value):
     return value * joint.steps_per_unit
 
 
-def bench_config(config):
+def bench_config(config, board_max_rate=BOARD_MAX_RATE):
     """arm.yaml with the board limits opened: positions effectively unlimited, and a top
     speed at the board's cap (ArmBridge sends these as LIMITS when it connects)."""
     joints = []
@@ -60,8 +60,10 @@ def bench_config(config):
         joints.append(replace(
             j, min=j.home - WIDE_STEPS / spu, max=j.home + WIDE_STEPS / spu,
             # JointConfig.max_rate() = ceil(v * spu * 1.1 + 100): land just under the cap.
-            max_velocity=(BOARD_MAX_RATE - 101) / (1.1 * spu)))
-    return type(config)(joints)
+            max_velocity=(board_max_rate - 101) / (1.1 * spu)))
+    opened = copy.copy(config)
+    opened.joints = joints
+    return opened
 
 
 class Bench:
@@ -69,6 +71,7 @@ class Bench:
     def __init__(self, config, port, ranges_path, results_path, log=print,
                  stall_path=None):
         self.arm_config = config                 # arm.yaml as written, for defaults
+        self.board_max_rate = BOARD_MAX_RATE
         self.config = bench_config(config)
         self.ranges_path = ranges_path
         self.results_path = results_path
@@ -94,10 +97,29 @@ class Bench:
 
     def connect(self, port):
         self.bridge.disconnect()
-        self.bridge = ArmBridge(self.config, port, log=self.log)
-        self.stale = set()
-        self.bridge.poll()   # connects: HELLO, then LIMITS for every joint
+        for _ in range(2):
+            self.bridge = ArmBridge(self.config, port, log=self.log)
+            self.stale = set()
+            self.bridge.poll()   # connects: HELLO, (v3) the driver table, LIMITS per joint
+            board_max = self.bridge.caps.get('max_rate')
+            if not board_max or board_max == self.board_max_rate:
+                break
+            # The limits were opened to a different cap than the board's: redo them.
+            self.log(f'The board tops out at {board_max} steps/s; reconnecting with that')
+            self.board_max_rate = board_max
+            self.config = bench_config(self.arm_config, board_max)
+            self.bridge.disconnect()
         return self.connected
+
+    @property
+    def max_spin_rate(self):
+        """steps/s, the board's cap for SPIN and STALLSEEK (from HELLO)."""
+        return self.bridge.caps.get('max_spin_rate', stall.MAX_RATE)
+
+    @property
+    def min_stall_current(self):
+        """mA, the lowest current STALLSEEK takes (from HELLO)."""
+        return self.bridge.caps.get('min_stall_ma', stall.MIN_CURRENT)
 
     def disconnect(self):
         self.stop()
@@ -457,8 +479,8 @@ class Bench:
             return False, f'{stall.JOINT} is not powered'
         if not self.position_known(joint):
             return False, 'Set zero first (put the ring on a stop by hand)'
-        if steps == 0 or not 0 < rate <= stall.MAX_RATE:
-            return False, f'Speed must be above 0 and at most {stall.MAX_RATE} steps/s'
+        if steps == 0 or not 0 < rate <= self.max_spin_rate:
+            return False, f'Speed must be above 0 and at most {self.max_spin_rate} steps/s'
         try:
             seq = self.bridge.link.send('STALLSEEK', stall.JOINT, steps, rate, sgthrs,
                                         current_ma)

@@ -44,7 +44,7 @@ then restart WSL (PowerShell: wsl --shutdown).
 Options
 -------
     --port      serial port of the board
-    --config    arm.yaml to use (default: arm_bridge's config/arm.yaml)
+    --config    arm.yaml to use (default: arm_config's config/arm.yaml)
     --data-dir  where results.csv and ranges.yaml are kept (default: ~/arm_bench)
 
 

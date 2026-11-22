@@ -5,7 +5,7 @@ import pytest
 
 from camera_path_ik.lens import LensConfigError, LensModel
 
-CONFIG = Path(__file__).resolve().parent.parent / 'config' / 'lens.yaml'
+CONFIG = Path(__file__).resolve().parents[2] / 'arm_config' / 'config' / 'lens.yaml'
 
 
 def test_shipped_config_loads():

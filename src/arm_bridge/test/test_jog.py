@@ -8,24 +8,25 @@ import pytest
 
 from arm_bridge.jog import FOCUS, PITCH, R, THETA, YAW, Z, JogGeometry, Jogger, brake_speed, \
     jog_limits
-from arm_bridge.planner import ArmConfig
+from arm_bridge.planner import load_config
 
 camera_path_ik = pytest.importorskip('camera_path_ik.arm_model')
+robot_description = pytest.importorskip('arm_description_v2').robot_description
 
 HERE = Path(__file__).resolve().parent
-CONFIG = HERE.parent / 'config' / 'arm.yaml'
-URDF = HERE.parent.parent / 'arm_description_v2' / 'urdf' / 'camera_arm_v2.urdf'
+CONFIG = HERE.parent.parent / 'arm_config' / 'config' / 'arm.yaml'
 DT = 0.02
 
 
 @pytest.fixture(scope='module')
 def model():
-    return camera_path_ik.ArmModel.from_urdf(URDF.read_text())
+    return camera_path_ik.ArmModel.from_urdf(
+        robot_description(arm_config_dir=CONFIG.parent))
 
 
 @pytest.fixture
 def jogger(model):
-    config = ArmConfig.load(CONFIG)
+    config = load_config(CONFIG)
     j = Jogger(JogGeometry.from_model(model), jog_limits(config, model), DT)
     j.start([0.5, 0.0, 0.2, 0.3, 0.0, 1.0])   # Theta, Z, R, Yaw, Pitch, Focus
     return j

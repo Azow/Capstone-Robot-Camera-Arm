@@ -10,6 +10,41 @@ timed segments, and steps every joint from a 50 kHz timer interrupt. The bring-u
 (`INFO`, `DRIVERS`, `ENDSTOPS`, `SPIN`) are still there for testing by hand. Homing (step 5)
 is not written yet: `HOME` answers `NOT_IMPLEMENTED`; use `SETPOS` on the bench.
 
+## Two sketches: v2 and v3
+
+| Sketch | Protocol | Driver table (slots, types, currents, microsteps, invert_dir) |
+|---|---|---|
+| `arm_firmware/` | v2 | compiled in (`kDrivers`): change it by editing and reflashing. The known-working version. |
+| `arm_firmware_v3/` | v3 | **none in the sketch**: `arm_bridge` sends it from `src/arm_config/config/arm.yaml` when it connects (`DRIVER ...`, `COMMIT n`), then `LIMITS`. |
+
+`arm_bridge` talks to either: it reads `proto=` from `HELLO` and only sends the driver table
+to v3. The v3 sketch:
+
+- keeps every driver disabled, and answers `NOT_CONFIGURED` to `LIMITS`, `ENABLE`, `HOME`,
+  `SETPOS`, `SEG`, `GO`, `DRIVERS`, `SPIN` and `STALLSEEK`, until a table is committed.
+  `HELLO`, `STATUS`, `PING`, `INFO`, `ENDSTOPS` (by `STOP_n` until then), `STOP`, `CLEAR` and
+  `DISABLE` always work;
+- fixes the table at the first `COMMIT` until reset. Re-sending the same table (a bridge
+  restart) is OK; a different one answers `BAD_STATE`: **reset the board after changing
+  anything in arm.yaml's `drivers`, `microsteps` or currents**;
+- reports its caps in `HELLO` (`max_rate`, `max_spin_rate`, `watchdog_ms`, `min_seg_us`,
+  `max_seg_us`, `min_stall_ma`, `configured`, `joints`), so the PC keeps no copy of them.
+
+To drive the v3 board by hand, paste the output of
+`ros2 run arm_config arm_config_board_lines` into the serial terminal first.
+
+### v3 hardware check (not run yet)
+
+1. Flash `arm_firmware_v3`.
+2. `HELLO` shows `proto=3 ... configured=0`; `ENABLE` answers `NOT_CONFIGURED`.
+3. Paste `arm_config_board_lines`; `COMMIT` answers `OK ... drivers=7`.
+4. With motor power on, `DRIVERS` lists every driver `ok`.
+5. `ENABLE`, then `SPIN` each joint a little: right motor, right direction.
+6. `ENDSTOPS` maps the Z switch to `Z` (Z1's slot 6) and FOCUS to its DIAG.
+7. Start `arm_bridge`: it connects and configures (log: `Connected to the board`).
+8. Kill and restart it: it reconnects without a reset.
+9. Reset the board: the bridge configures it again.
+
 ## Bench build and run build
 
 `#define BENCH_TESTS` near the top of the sketch (Settings) picks which firmware you flash:

@@ -12,6 +12,7 @@ import time
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from camera_path_interfaces.msg import ArmStatus, JogCommand
+import camera_path_topics as topics
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -20,7 +21,7 @@ from std_msgs.msg import Bool
 
 from arm_teleop.mapping import Mapping, Teleop
 
-LOCKED_TOPIC = '/arm_teleop/locked'
+LOCKED_TOPIC = topics.TELEOP_LOCKED
 LATCHED_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
 
@@ -37,10 +38,10 @@ class TeleopNode(Node):
         self.declare_parameter('rate', 50.0)
         path = self.get_parameter('mapping').value
         self._teleop = Teleop(Mapping.load(path))
-        self._jog_pub = self.create_publisher(JogCommand, '/arm/jog', 10)
+        self._jog_pub = self.create_publisher(JogCommand, topics.ARM_JOG, 10)
         self._locked_pub = self.create_publisher(Bool, LOCKED_TOPIC, LATCHED_QOS)
-        self.create_subscription(Joy, '/joy', self._on_joy, 10)
-        self.create_subscription(ArmStatus, '/arm/status', self._on_status, 1)
+        self.create_subscription(Joy, topics.JOY, self._on_joy, 10)
+        self.create_subscription(ArmStatus, topics.ARM_STATUS, self._on_status, 1)
         self._jog_enabled = False
         self._shown_locked = None
         self.create_timer(1.0 / self.get_parameter('rate').value, self._tick)

@@ -1,5 +1,6 @@
-from setuptools import find_packages, setup
 from glob import glob
+
+from setuptools import find_packages, setup
 
 package_name = 'arm_description_v2'
 
@@ -11,7 +12,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/urdf', ['urdf/camera_arm_v2.urdf', 'urdf/scene.urdf']),
+        ('share/' + package_name + '/urdf', ['urdf/camera_arm_v2.urdf.xacro', 'urdf/scene.urdf']),
         ('share/' + package_name + '/meshes', glob('meshes/*.STL')),
         ('share/' + package_name + '/launch', ['launch/display.launch.py']),
         ('share/' + package_name + '/launch', ['launch/display.rviz'])

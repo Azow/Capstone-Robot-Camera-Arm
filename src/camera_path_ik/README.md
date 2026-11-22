@@ -25,7 +25,7 @@ ros2_control or MoveIt.
 | `arm_model.py` | Measures the arm (axes, offsets, reach) from the forward kinematics and checks the joint layout. |
 | `ik.py` | The closed-form IK. One target -> joint positions, or the reason it can't be reached. |
 | `ik_numeric.py` | A slow numerical solver that knows nothing about the layout. Only the tests use it, as a cross-check. |
-| `lens.py` | Lens focus model: camera-to-focus-point distance -> focus ring angle, from `config/lens.yaml`. |
+| `lens.py` | Lens focus model: camera-to-focus-point distance -> focus ring angle, from `arm_config`'s `config/lens.yaml`. |
 | `ik_node.py` | ROS node: PathTable in, JointState (for RViz) and PathIkStatus (for the editor) out. |
 | `launch/preview.launch.py` | Editor + arm + IK + camera view + RViz. |
 
@@ -70,11 +70,12 @@ Optional launch arguments:
   freely, any number of turns. Off by default: the arm keeps every URDF joint
   limit. The other joints always keep their limits.
 
-The arm is `arm_description_v2`'s `camera_arm_v2.urdf`. `describe_arm` prints
-what the solver measured:
+The arm is `arm_description_v2`'s `camera_arm_v2.urdf.xacro`, rendered with joint
+types and limits from `arm_config`'s `arm.yaml`. `describe_arm` prints what the solver
+measured (no argument: that arm; or give a `.urdf` or `.urdf.xacro` path):
 
 ```bash
-ros2 run camera_path_ik describe_arm ~/capstone_ws/src/arm_description_v2/urdf/camera_arm_v2.urdf
+ros2 run camera_path_ik describe_arm
 ```
 
 For the current URDF: the wrist (Yaw axis) reaches 0.025 to 0.415 m from the
@@ -105,11 +106,11 @@ their limits.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `urdf_path` | `arm_description_v2`'s `camera_arm_v2.urdf` | Arm to measure. |
+| `urdf_path` | `arm_description_v2`'s `camera_arm_v2.urdf.xacro`, rendered | Arm to measure. |
 | `sample_period` | 0.02 | Seconds between dense points. Must match the editor's `path_node` so both use the same points. |
 | `speed` | 1.0 | Playback time multiplier (2.0 plays the path in half its time). The editor's Speed dropdown sets it. |
 | `free_spin` | false | Ignore the Theta and Yaw limits. Read once at startup. |
-| `lens_config` | this package's `config/lens.yaml` | Lens focus model. Read once at startup. |
+| `lens_config` | `arm_config`'s `config/lens.yaml` | Lens focus model. Read once at startup. |
 | `frame_id` | `base_link` | Frame of the path points, for the focus label. |
 
 All but `urdf_path`, `free_spin` and `lens_config` can be changed while running. `sample_period` re-solves
@@ -222,7 +223,7 @@ are kept from the previous point and only the position is solved.
 
 The closed form is exact apart from the URDF's rounding. CAD exports that write
 1.5708 for pi/2 leave the Yaw axis ~1e-5 rad off parallel, enough to fail the
-tests' 1e-5 rad aim check, so `camera_arm_v2.urdf` uses full-precision angles.
+tests' 1e-5 rad aim check, so `camera_arm_v2.urdf.xacro` uses full-precision angles.
 On the current URDF, 2000 random round trips land within 1e-14 m and 2e-6 deg,
 at about 0.3 ms per point.
 
@@ -267,7 +268,7 @@ RViz shows a label above the camera (`/camera_path/focus_label`): the distance a
 angle at the current point, in orange when it's closer than the lens can focus (the angle
 is then held at the close stop, and ik_node logs a warning).
 
-**Changing the lens** means editing `config/lens.yaml` only:
+**Changing the lens** means editing `src/arm_config/config/lens.yaml` only:
 
 - `model: ideal` (the default): angle = throw × min_focus / distance. Needs `throw_deg`
   and `min_focus_m`. A placeholder until the lens is calibrated.
@@ -276,4 +277,4 @@ is then held at the close stop, and ik_node logs a warning).
 - `sensor_offset_m`: lens distances are measured from the sensor; this corrects for the
   camera point not being exactly at the sensor.
 
-Check a config by eye: `ros2 run camera_path_ik lens_table src/camera_path_ik/config/lens.yaml`.
+Check a config by eye: `ros2 run camera_path_ik lens_table src/arm_config/config/lens.yaml`.

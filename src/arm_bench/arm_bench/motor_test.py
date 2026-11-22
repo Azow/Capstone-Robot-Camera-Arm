@@ -30,7 +30,8 @@ from python_qt_binding.QtWidgets import (
     QShortcut, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from arm_bridge.planner import ArmConfig
+import arm_config
+from arm_bridge.planner import load_config
 
 from arm_bench import results
 from arm_bench.stall_panel import StallPanel
@@ -59,12 +60,7 @@ HELP = ('1. Pick a joint and power it (Power row; with "Only the selected joint"
 
 
 def _default_config():
-    try:
-        from ament_index_python.packages import get_package_share_directory
-        return os.path.join(get_package_share_directory('arm_bridge'), 'config', 'arm.yaml')
-    except Exception:   # not installed through colcon: use the source tree
-        here = os.path.dirname(os.path.abspath(__file__))
-        return os.path.join(here, '..', '..', 'arm_bridge', 'config', 'arm.yaml')
+    return arm_config.default_path()   # installed, else the source tree
 
 
 def _ports():
@@ -687,13 +683,13 @@ class MotorTestWindow(QWidget):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Motor speed/acceleration test bench.')
     parser.add_argument('--port', default=_ports()[0], help='serial port of the board')
-    parser.add_argument('--config', default=_default_config(), help="arm_bridge's arm.yaml")
+    parser.add_argument('--config', default=_default_config(), help="arm_config's arm.yaml")
     parser.add_argument('--data-dir', default=os.path.expanduser('~/arm_bench'),
                         help='where results.csv and ranges.yaml are kept')
     # Launched with ros2 run it may also get --ros-args ...; ignore those.
     args, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
 
-    config = ArmConfig.load(args.config)
+    config = load_config(args.config)
     bench = Bench(config, args.port, os.path.join(args.data_dir, 'ranges.yaml'),
                   os.path.join(args.data_dir, 'results.csv'))
     app = QApplication(sys.argv[:1])

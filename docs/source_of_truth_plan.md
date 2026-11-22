@@ -1,6 +1,6 @@
 # Plan: one source of truth for arm hardware config
 
-Status: **planned, not started.** Written 2026-11-20 as a handoff for whoever (human or agent)
+Status: **Phases 1–3 and 5 done, Phase 4 code done (hardware check pending) (2026-11-22); Phase 6 to do.** Written 2026-11-20 as a handoff for whoever (human or agent)
 carries it out. Each phase below is meant to be one PR, done in order.
 
 ## 1. Goal
@@ -31,7 +31,7 @@ already drifted. After this work:
 | 7 | Starting values: **use the URDF's limits**. All values will be updated later; this work moves numbers, it does not re-tune them. |
 | 8 | **Theta, Yaw and Pitch stay continuous for now.** In the config this is a per-joint `continuous: true` flag, so turning limits back on is a one-line change. |
 | 9 | FOCUS run current is **1000 mA** (the firmware's value). Every copy that says 450 is wrong. |
-| 10 | The baseline is what's on `origin/main` (commit `bc13b54` when this was written). Ignore unpushed local edits; in particular THETA is **16** microsteps with steps_per_unit 2546.48, not 8. |
+| 10 | The baseline is current `main` (corrected 2026-11-22; it was `bc13b54`). THETA is **8** microsteps on a 20:360 ring (18:1), steps_per_unit 4583.66, max_velocity 7.9, matching the firmware's `kDrivers`. |
 | 11 | Topic and service names go in one Python module. |
 
 ## 3. Inventory: what is duplicated today
@@ -78,10 +78,10 @@ joints:
     min: -3.14
     max: 3.14
     home: 0.0
-    max_velocity: 14.0
+    max_velocity: 7.9
     max_accel: 2.0
-    microsteps: 16               # per joint: every driver on the joint uses it (D-12)
-    transmission: {reduction: 5.0}            # GUESS
+    microsteps: 8                # per joint: every driver on the joint uses it (D-12)
+    transmission: {motor_teeth: 20, joint_teeth: 360}   # 18:1, measured 2026-11-14
     drivers:
       - {name: THETA, slot: 7, type: TMC5160, run_current_ma: 2000, invert_dir: false}
   Z:
@@ -171,8 +171,8 @@ Notes:
 An optional `steps_per_unit:` key on a joint overrides the computed value, for a value
 measured on the real arm (for example by the focus stall test). The loader logs both values
 when the override is used. With the baseline values above, the computed numbers must match
-the current hand-typed ones: THETA 2546.48, Z and R 80000, YAW 7053.71, PITCH 3819.72,
-FOCUS 916.73 (to ±0.01). This is a unit test.
+the current hand-typed ones: THETA 4583.66, Z and R 80000, YAW 7053.75 (typed as 7053.71,
+which was slightly off), PITCH 3819.72, FOCUS 916.73 (to ±0.01). This is a unit test.
 
 **Validation in the loader** (fail loudly, with the joint name in the message):
 - joint keys equal `protocol.JOINTS`, in order;
@@ -191,12 +191,24 @@ FOCUS 916.73 (to ±0.01). This is a unit test.
 
 ### Phase 0: setup
 
-- Branch from `main`. Install xacro (`sudo apt install ros-jazzy-xacro`). At the time of
-  writing it is not installed in this workspace.
+- Work on `main` directly (no branches). xacro is already installed (`/opt/ros/jazzy/bin/xacro`).
 - Build and run the existing tests, and note the result as the baseline:
   `colcon build && colcon test && colcon test-result --verbose`.
 
-### Phase 1: create `arm_config`
+### Phase 1: create `arm_config` — DONE 2026-11-22
+
+As built, differences from the text below:
+- `jog_velocity` is in the yaml too (added by the controller-jog work).
+- `load(path=None, board_joints=None)`: arm_config doesn't import arm_bridge (that would be
+  circular), so the order check runs only when the caller passes `protocol.JOINTS`.
+- `JointConfig.min/max` are the *effective* limits: a continuous joint gets
+  home ± `WIDE_STEPS`/steps_per_unit, so the planner, jogging and the bridge need no change.
+  The yaml's own min/max are in `limit_min/limit_max` (for the URDF in Phase 3).
+- `ArmConfig.reorder` raises `KeyError` (the planner's `PlanError` stays in arm_bridge).
+- Current caps: TMC5160 2400 mA, TMC2209 1750 mA (TMCStepper full scale with the firmware's
+  sense resistors). Driver names are 1–7 letters/digits (the firmware's `char[8]`).
+- `lens.yaml` is copied into arm_config; the camera_path_ik copy is deleted in Phase 2.
+
 
 - New ament_python package `src/arm_config/`, set up like the others (`package.xml`,
   `setup.py`, `setup.cfg`, `resource/arm_config`). It depends on `python3-yaml` and
@@ -224,7 +236,21 @@ FOCUS 916.73 (to ±0.01). This is a unit test.
   validation error triggers; the order check.
 - Do not change any consumer yet.
 
-### Phase 2: Python consumers use `arm_config`
+### Phase 2: Python consumers use `arm_config` — DONE 2026-11-22
+
+As built:
+- `arm_bridge.planner` re-exports `ArmConfig`/`JointConfig` and adds `load_config(path=None)`
+  (arm_config + the `protocol.JOINTS` order check) and `reorder(config, names, positions)`
+  (turns arm_config's `KeyError` into `PlanError`). Callers use `load_config`.
+- `JointConfig.motor_steps_per_rev` (full steps × microsteps) replaces bench.py's
+  `FULL_STEPS_PER_REV` and stall.py's `MOTOR_STEPS_PER_REV`; `stall.run_current(joint)` and
+  `stall.motor_gear_teeth(joint)` replace the constants.
+- bridge_node's `config` parameter defaults to `''` (= arm_config's file) and logs the path.
+- Z and R now get their real limits; the baseline's failing `test_bridge_jogs_one_joint`
+  passes. The fake board's StallGuard model now scales by 1000 mA, not 450.
+- Small README fixes in camera_path_ik, arm_bridge and arm_bench (the moved files); the rest of
+  the docs stay for Phase 6.
+
 
 - `arm_bridge`:
   - `bridge_node.py` defaults to `arm_config`'s `arm.yaml` (keep the `config` parameter as an
@@ -248,7 +274,21 @@ FOCUS 916.73 (to ±0.01). This is a unit test.
 - Acceptance: all tests pass, and `grep -rn "arm_bridge.*config.*arm.yaml\|STEPS_PER_MOTOR_REV\|450" src`
   finds nothing relevant.
 
-### Phase 3: the URDF becomes a xacro
+### Phase 3: the URDF becomes a xacro — DONE 2026-11-22
+
+As built:
+- Joint type comes from a `joint_type` lookup property (`xacro:attribute` inside a macro
+  doesn't reach the parent `<joint>`); `<limit>` comes from an `arm_limit` macro. The yaml's
+  raw min/max are used (for continuous joints too, as before).
+- `arm_description_v2` has `robot_description(arm_config_dir=None, path=None)`,
+  `xacro_path()` and `load_urdf(path=None)` (renders a `.xacro`, reads a plain file).
+- `urdf_path` on ik_node **and arm_bridge** (live jogging, not in the list below) now
+  defaults to `''` = the rendered xacro; `describe_arm` takes no argument for the arm.
+- Golden test: `arm_description_v2/test/test_xacro.py` against
+  `test/fixtures/camera_arm_v2_original.urdf`. It fails on a one-digit origin change.
+- arm_description_v2's flake8/pep257 now pass (fixed the old launch-file style errors).
+- Also fixed a Phase 2 bug: bridge_node logged an undefined `config_path` at startup.
+
 
 - In `arm_description_v2/urdf/`, rename `camera_arm_v2.urdf` to `camera_arm_v2.urdf.xacro`.
   Add `<xacro:arg name="arm_config_dir" default="$(find arm_config)/config"/>` and
@@ -284,7 +324,24 @@ FOCUS 916.73 (to ±0.01). This is a unit test.
   `test/` as a fixture for this). Only type, limits and velocity may differ.
 - Do not touch `src/arm_description` (v1) or the SolidWorks export folder.
 
-### Phase 4: protocol v3, so the board gets its config at connect
+### Phase 4: protocol v3, so the board gets its config at connect — CODE DONE 2026-11-22, hardware check pending
+
+As built (the user's call: a NEW sketch, not an edit of the working one):
+- `firmware/arm_firmware/` (v2, driver table compiled in) is **unchanged**. The v3 work is in
+  `firmware/arm_firmware_v3/arm_firmware_v3.ino` (fw 0.6). Both compile with arduino-cli
+  (STM32 core 3.0.0, GenF4 F446ZETx, CDCgen); v3 has no warnings with `--warnings all`.
+- `arm_bridge` speaks both: `protocol.SUPPORTED_PROTOCOLS = (2, 3)`. With v2 it skips
+  DRIVER/COMMIT and logs that the table is compiled in; caps it doesn't report come from
+  `protocol.V2_CAPS`. `ArmBridge.caps` / `.proto` hold the HELLO values.
+- `ArmConfig.driver_rows()` (arm_config) is the one formatter for DRIVER args, used by the
+  bridge and `arm_config_board_lines`.
+- fake_board speaks v3 by default, `--proto 2` (or `BoardSim(proto=2)`) for the old sketch.
+- arm_bench: `Bench.max_spin_rate` / `min_stall_current` come from the caps; `connect()`
+  reconnects once with limits opened to the board's reported `max_rate`.
+- ENDSTOPS before COMMIT prints `STOP_0..STOP_7`; STALLSEEK checks FOCUS is on a TMC2209.
+- The v3 hardware check list is in `firmware/README.md`.
+- Also fixed (was already there): bridge_node's shutdown crashed if the board went away.
+
 
 **Firmware** (`firmware/arm_firmware/arm_firmware.ino`):
 - Delete the `kDrivers` const table and its long motor comments. Keep `kSlotPins`,
@@ -352,7 +409,18 @@ FOCUS 916.73 (to ±0.01). This is a unit test.
   7. kill and restart it: it reconnects without a reset;
   8. reset the board: the bridge reconfigures.
 
-### Phase 5: one module for topic names
+### Phase 5: one module for topic names — DONE 2026-11-22
+
+As built:
+- The module is `camera_path_topics` (its own package name, installed by
+  camera_path_interfaces with `ament_python_install_package`): `import camera_path_topics as
+  topics`, then `topics.TABLE`, `topics.ARM_STATUS`, `topics.arm_trigger('home')`, ...
+- Also covers arm_teleop (`/joy`, `/arm/jog`, `/arm/status`, `/arm_teleop/locked`), the
+  preview launch's `/preview/joint_states` remap, and the two node parameter services.
+- Nodes keep their local constant names (`TABLE_TOPIC = topics.TABLE`) so the code reads
+  the same. RViz configs (`*.rviz`) still name topics themselves.
+- Checked at runtime: arm_bridge, ik_node and teleop advertise the same names as before.
+
 
 - `camera_path_interfaces` is ament_cmake. Add a Python package to it with
   `ament_cmake_python` (`ament_python_install_package(camera_path_interfaces_py)`, or a
@@ -384,7 +452,7 @@ FOCUS 916.73 (to ±0.01). This is a unit test.
 
 - **FOCUS at 1000 mA** is above the NEMA 14's 0.6 A rating (per the old comment). It was
   decided as 1000 (decision 9); keep it, but put that note in the config comment.
-- THETA's `reduction: 5.0` and the Z/R belt are guesses; the lens gear tooth count is an
+- The Z/R belt is a guess; the lens gear tooth count is an
   estimate. They stay marked `GUESS` / `ESTIMATED` in the yaml.
 - Theta, Yaw and Pitch being continuous is temporary (decision 8).
 - The Pitch joint has two motors on one driver (current is split if they're wired in

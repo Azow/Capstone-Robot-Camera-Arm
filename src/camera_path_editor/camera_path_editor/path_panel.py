@@ -27,6 +27,7 @@ import signal
 import sys
 import time
 
+import camera_path_topics as topics
 import rclpy
 from camera_path_interfaces.msg import (
     ArmStatus, PathIkStatus, PathRow, PathTable, PlaybackState,
@@ -51,23 +52,23 @@ from camera_path_editor.sampling import (
 )
 from camera_path_editor.table_file import load_table, save_table, TableFileError
 
-TABLE_TOPIC = '/camera_path/table'
-IK_STATUS_TOPIC = '/camera_path/ik_status'
+TABLE_TOPIC = topics.TABLE
+IK_STATUS_TOPIC = topics.IK_STATUS
 # path_node's parameter service, for display settings that aren't part of the path.
-PATH_NODE_PARAMS = '/camera_path_node/set_parameters'
+PATH_NODE_PARAMS = topics.PATH_NODE_PARAMS
 # camera_path_ik's playback controls; the panel follows its PlaybackState.
-PLAYBACK_TOPIC = '/camera_path/playback'
-SEEK_TOPIC = '/camera_path/seek'
-SET_PLAYING_SERVICE = '/camera_path/set_playing'
-IK_NODE_PARAMS = '/camera_path_ik/set_parameters'
+PLAYBACK_TOPIC = topics.PLAYBACK
+SEEK_TOPIC = topics.SEEK
+SET_PLAYING_SERVICE = topics.SET_PLAYING
+IK_NODE_PARAMS = topics.IK_NODE_PARAMS
 # Speed dropdown: label and camera_path_ik's `speed` multiplier.
 SPEEDS = (('0.25x', 0.25), ('0.5x', 0.5), ('1x', 1.0), ('2x', 2.0), ('4x', 4.0))
 DEFAULT_PLAYBACK_SPEED = '1x'
 # arm_bridge: the real arm (or the fake board).
-ARM_STATUS_TOPIC = '/arm/status'
-ARM_SERVICES = ('run', 'stop', 'home', 'clear', 'assume_homed')   # all Trigger
-ARM_ENABLE_SERVICE = '/arm/enable'
-ARM_JOG_ENABLE_SERVICE = '/arm/jog_enable'
+ARM_STATUS_TOPIC = topics.ARM_STATUS
+ARM_SERVICES = topics.ARM_TRIGGERS   # all Trigger
+ARM_ENABLE_SERVICE = topics.ARM_ENABLE
+ARM_JOG_ENABLE_SERVICE = topics.ARM_JOG_ENABLE
 ARM_STALE_AFTER = 1.0       # s without an ArmStatus before the Arm row is greyed out
 STOP_COLOR = QColor(200, 30, 30)
 
@@ -170,7 +171,7 @@ class PathPanel(QMainWindow):
         self._seek_pub = node.create_publisher(UInt32, SEEK_TOPIC, 10)
         node.create_subscription(PlaybackState, PLAYBACK_TOPIC, self._on_playback, LATCHED_QOS)
         self._playing = False
-        self._arm_clients = {name: node.create_client(Trigger, f'/arm/{name}')
+        self._arm_clients = {name: node.create_client(Trigger, topics.arm_trigger(name))
                              for name in ARM_SERVICES}
         self._arm_enable_client = node.create_client(SetBool, ARM_ENABLE_SERVICE)
         self._arm_jog_client = node.create_client(SetBool, ARM_JOG_ENABLE_SERVICE)

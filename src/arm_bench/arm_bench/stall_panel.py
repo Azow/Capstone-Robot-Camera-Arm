@@ -189,8 +189,10 @@ class StallPanel(QWidget):
         self.sgthrs = _edit(str(stall.DEFAULT_SGTHRS), QIntValidator(0, 255))
         self.sgthrs_note = QLabel('')
         self.current = _edit(str(stall.DEFAULT_CURRENT),
-                             QIntValidator(stall.MIN_CURRENT, stall.RUN_CURRENT))
-        current_note = QLabel(f'{stall.MIN_CURRENT}..{stall.RUN_CURRENT} mA')
+                             QIntValidator(self.bench.min_stall_current,
+                                           stall.run_current(self.joint)))
+        current_note = QLabel(f'{self.bench.min_stall_current}..'
+                              f'{stall.run_current(self.joint)} mA')
         travel = stall.TRAVEL_MARGIN * stall.steps_to_deg(self.joint, predicted)
         self.travel = _edit(f'{travel:.0f}', QDoubleValidator(0.1, 3600, 1))
         self.travel_note = QLabel('')
@@ -259,12 +261,13 @@ class StallPanel(QWidget):
         if None in (speed, sgthrs, current, travel):
             raise ValueError('Fill in every box')
         rate = round(stall.deg_to_steps(self.joint, speed))
-        if not 0 < rate <= stall.MAX_RATE:
-            raise ValueError(f'Speed must give 1..{stall.MAX_RATE} steps/s')
+        if not 0 < rate <= self.bench.max_spin_rate:
+            raise ValueError(f'Speed must give 1..{self.bench.max_spin_rate} steps/s')
         if not 0 <= sgthrs <= 255:
             raise ValueError('Threshold is 0..255')
-        if not stall.MIN_CURRENT <= current <= stall.RUN_CURRENT:
-            raise ValueError(f'Current is {stall.MIN_CURRENT}..{stall.RUN_CURRENT} mA')
+        lowest, highest = self.bench.min_stall_current, stall.run_current(self.joint)
+        if not lowest <= current <= highest:
+            raise ValueError(f'Current is {lowest}..{highest} mA')
         steps = self._sign() * round(stall.deg_to_steps(self.joint, travel))
         if steps == 0:
             raise ValueError('Max travel must be above 0')
@@ -278,7 +281,8 @@ class StallPanel(QWidget):
         speed = _number(self.speed)
         rate = stall.deg_to_steps(self.joint, speed) if speed else 0
         self.speed_steps.setText(f'= {rate:,.0f} steps/s' +
-                                 (f' (max {stall.MAX_RATE:,})' if rate > stall.MAX_RATE else ''))
+                                 (f' (max {self.bench.max_spin_rate:,})'
+                                  if rate > self.bench.max_spin_rate else ''))
         sgthrs = _number(self.sgthrs)
         self.sgthrs_note.setText(f'trips at SG ≤ {2 * sgthrs:.0f}' if sgthrs is not None
                                  else '0..255')
@@ -332,7 +336,8 @@ class StallPanel(QWidget):
         return (f'Measured <b>{row["span_steps"]}</b> steps vs predicted '
                 f'<b>{row["predicted_steps"]}</b>: <b style="color:{color}">{error:+.2f}%</b>. '
                 f'Implies {row["implied_steps_per_unit"]} steps/rad, a '
-                f'{row["implied_lens_teeth"]}-tooth lens gear (with the {stall.MOTOR_GEAR_TEETH}'
+                f'{row["implied_lens_teeth"]}-tooth lens gear (with the '
+                f'{stall.motor_gear_teeth(self.joint)}'
                 f'-tooth motor gear). Lowest SG after start-up: {row["sg_min"]}. '
                 'If it stalled far too early, the threshold is too high (look at the graph).')
 

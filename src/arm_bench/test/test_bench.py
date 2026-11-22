@@ -6,13 +6,13 @@ from pathlib import Path
 import pytest
 
 from arm_bridge.fake_board import FAKE_LENS_SPAN, BoardSim, serve
-from arm_bridge.planner import ArmConfig
+from arm_bridge.planner import load_config
 from arm_bridge.protocol import MIN_SEGMENT_US
 
 from arm_bench import profile, results, stall
 from arm_bench.bench import MAX_TEST_RATE, TEST_DONE, Bench, bench_config
 
-CONFIG = Path(__file__).resolve().parents[2] / 'arm_bridge' / 'config' / 'arm.yaml'
+CONFIG = Path(__file__).resolve().parents[2] / 'arm_config' / 'config' / 'arm.yaml'
 
 
 # ----- profile ---------------------------------------------------------------
@@ -73,8 +73,29 @@ def test_results_and_ranges_round_trip(tmp_path):
 
 # ----- against the fake board ------------------------------------------------
 
+def _driver_table():
+    rows = load_config(CONFIG).driver_rows()
+    return ['DRIVER ' + ' '.join(str(v) for v in row) for row in rows] + [f'COMMIT {len(rows)}']
+
+
+def test_bench_reopens_limits_to_the_boards_reported_cap(tmp_path):
+    link = str(tmp_path / 'octopus')
+    threading.Thread(target=serve, args=(link, BoardSim(max_rate=30000)), daemon=True).start()
+    for _ in range(300):
+        if os.path.exists(link):
+            break
+        time.sleep(0.01)
+    b = Bench(load_config(CONFIG), link, str(tmp_path / 'ranges.yaml'),
+              str(tmp_path / 'results.csv'), log=lambda m: None)
+    assert b.connect(link)
+    assert b.board_max_rate == 30000
+    assert all(29000 < j.max_rate() <= 30000 for j in b.config.joints)
+    assert b.max_spin_rate == 20000 and b.min_stall_current == 50
+    b.disconnect()
+
+
 def test_bench_config_opens_limits_to_board_cap():
-    config = bench_config(ArmConfig.load(CONFIG))
+    config = bench_config(load_config(CONFIG))
     for j in config.joints:
         assert 39000 < j.max_rate() <= 40000
         lo, hi = j.step_limits()
@@ -89,7 +110,7 @@ def bench(tmp_path):
         if os.path.exists(link):
             break
         time.sleep(0.01)
-    b = Bench(ArmConfig.load(CONFIG), link, str(tmp_path / 'ranges.yaml'),
+    b = Bench(load_config(CONFIG), link, str(tmp_path / 'ranges.yaml'),
               str(tmp_path / 'results.csv'), log=lambda m: None)
     assert b.connect(link)
     yield b
@@ -178,7 +199,7 @@ def test_console_passes_commands_through(bench):
 # ----- focus stall test -------------------------------------------------------
 
 def test_stall_compare_matches_arm_yaml():
-    joint = ArmConfig.load(CONFIG).joints[5]
+    joint = load_config(CONFIG).joints[5]
     predicted = stall.predicted_span(joint)
     c = stall.compare(joint, predicted)
     assert c['error_pct'] == pytest.approx(0.0)
@@ -233,7 +254,7 @@ def test_emergency_stop_aborts_seek_and_disables(bench):
 
 def test_fake_board_powers_single_joints():
     sim = BoardSim()
-    for line in ['HELLO'] + [f'LIMITS {j} -100000 100000 20000'
+    for line in ['HELLO'] + _driver_table() + [f'LIMITS {j} -100000 100000 20000'
                              for j in ('THETA', 'Z', 'R', 'YAW', 'PITCH', 'FOCUS')] + [
             'SETPOS 0 0 0 0 0 0', 'ENABLE YAW']:
         assert ' OK ' in sim.handle(line, 0.0)[0], line

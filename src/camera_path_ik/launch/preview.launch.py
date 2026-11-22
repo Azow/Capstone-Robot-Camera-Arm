@@ -18,7 +18,9 @@ B (Space on the keyboard pad) to unlock.
 
 import os
 
+import arm_description_v2
 from ament_index_python.packages import get_package_share_directory
+import camera_path_topics as topics
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -45,7 +47,7 @@ def _arm_dependent_nodes(context, urdf_path, robot_description, sample_period, f
         }],
         # With an arm attached, /joint_states is the board's position; the preview
         # moves the ghost instead.
-        remappings=[] if arm == 'none' else [('/joint_states', '/preview/joint_states')],
+        remappings=[] if arm == 'none' else [(topics.JOINT_STATES, topics.PREVIEW_JOINT_STATES)],
     )
     rviz_config = os.path.join(rviz_dir, 'preview.rviz' if arm == 'none' else 'preview_arm.rviz')
     rviz = Node(
@@ -115,9 +117,10 @@ def _jog_nodes(context):
 
 def generate_launch_description():
     urdf_dir = os.path.join(get_package_share_directory('arm_description_v2'), 'urdf')
-    urdf_path = os.path.join(urdf_dir, 'camera_arm_v2.urdf')
-    with open(urdf_path) as f:
-        robot_description = f.read()
+    # The arm, rendered from its xacro with limits from arm_config. ik_node and arm_bridge
+    # render the same thing themselves (urdf_path '' = this), so pass nothing to them.
+    robot_description = arm_description_v2.robot_description()
+    urdf_path = ''
     with open(os.path.join(urdf_dir, 'scene.urdf')) as f:
         scene_description = f.read()
 

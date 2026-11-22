@@ -1,5 +1,6 @@
 # The camera lens, for turning camera-to-focus-point distance into a focus ring angle.
-# Read by ik_node (parameter lens_config); see camera_path_ik/lens.py.
+# Read by ik_node (parameter lens_config); see camera_path_ik/lens.py. FOCUS's limits in
+# arm.yaml (same directory) come from throw_deg.
 #
 # Ring angle 0 is the infinity stop; it grows toward the close-focus stop.
 #

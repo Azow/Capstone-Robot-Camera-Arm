@@ -21,6 +21,7 @@ import time
 
 import rclpy
 from camera_path_interfaces.msg import ArmStatus
+import camera_path_topics as topics
 from python_qt_binding.QtCore import QPointF, QRectF, Qt, QTimer
 from python_qt_binding.QtGui import QColor, QFont, QPainter, QPen
 from python_qt_binding.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
@@ -115,9 +116,9 @@ class KeyboardPad(QWidget):
         super().__init__()
         self._node = node
         self._m = mapping
-        self._pub = node.create_publisher(Joy, '/joy', 10)
+        self._pub = node.create_publisher(Joy, topics.JOY, 10)
         node.create_subscription(Bool, LOCKED_TOPIC, self._on_locked, LATCHED_QOS)
-        node.create_subscription(ArmStatus, '/arm/status', self._on_status, 1)
+        node.create_subscription(ArmStatus, topics.ARM_STATUS, self._on_status, 1)
         self._held = {}            # control -> set of directions held
         self._fine = False
         self._locked = None

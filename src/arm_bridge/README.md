@@ -44,8 +44,9 @@ so use **Set home here** with the arm placed at its home position by hand.
 
 ## Config
 
-`config/arm.yaml`: steps per rad/m, home position, soft limits, and speed/acceleration limits
-per joint. **All placeholders** until the motors and transmissions are chosen. A path that is
+The joint config (steps per rad/m, home position, soft limits, speed/acceleration limits) comes
+from the `arm_config` package's `config/arm.yaml`; the `config` parameter overrides the path.
+A path that is
 too fast for a joint is refused with a message saying which point and joint.
 
 `FOCUS` is the lens focus ring (`Focus` in the trajectory, from camera_path_ik's lens model).
