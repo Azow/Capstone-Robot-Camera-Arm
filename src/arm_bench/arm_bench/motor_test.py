@@ -35,7 +35,7 @@ from arm_bridge.planner import ArmConfig
 from arm_bench import results
 from arm_bench.stall_panel import StallPanel
 from arm_bench.bench import (
-    MAX_TEST_RATE, STEPS_PER_MOTOR_REV, Bench, display_to_steps, steps_to_display, unit,
+    MAX_TEST_RATE, Bench, display_to_steps, motor_steps_per_rev, steps_to_display, unit,
 )
 
 POLL_MS = 20
@@ -579,7 +579,7 @@ class MotorTestWindow(QWidget):
         j = self._joint_config()
         v = abs(display_to_steps(j, self.speed.value()))
         a = abs(display_to_steps(j, self.accel.value()))
-        self.speed_steps.setText(f'= {v:,.0f} steps/s = {v / STEPS_PER_MOTOR_REV:.2f} motor '
+        self.speed_steps.setText(f'= {v:,.0f} steps/s = {v / motor_steps_per_rev(j):.2f} motor '
                                  f'rev/s  (max {MAX_TEST_RATE:,})')
         self.accel_steps.setText(f'= {a:,.0f} steps/s²')
         self.estimate.setText('')

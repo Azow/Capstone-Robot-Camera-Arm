@@ -21,7 +21,7 @@ from arm_bench import profile, results, stall
 BOARD_MAX_RATE = 40000      # steps/s, the firmware's kMaxRate
 MAX_TEST_RATE = 38000       # steps/s; headroom for rounding to whole steps per segment
 WIDE_STEPS = 200_000_000    # board soft limits, steps either side of 0: effectively none
-STEPS_PER_MOTOR_REV = 200 * 16   # 1.8 deg motors at 16 microsteps (arm.yaml, firmware)
+MICROSTEPS = {'THETA': 8}   # per joint, must match the sketch's kDrivers; others are 16
 TEST_DONE = 'Test finished'
 DRIVERS_TIMEOUT = 3.0
 SEEK_SLACK = 5.0            # s past a stall seek's longest possible time before giving up
@@ -29,6 +29,11 @@ SEEK_SLACK = 5.0            # s past a stall seek's longest possible time before
 
 def is_linear(joint):
     return joint.name in ('Z', 'R')
+
+
+def motor_steps_per_rev(joint):
+    """Steps per motor shaft turn: 1.8 deg motors (200 full steps) x the joint's microsteps."""
+    return 200 * MICROSTEPS.get(joint.name, 16)
 
 
 def unit(joint):
@@ -385,7 +390,7 @@ class Bench:
             'joint': j.name, 'speed': f'{speed:g}', 'accel': f'{accel:g}', 'unit': unit(j),
             'travel': f'{steps_to_display(j, upper):.2f}', 'cycles': cycles,
             'pause_s': f'{pause:g}', 'speed_steps_s': round(v), 'accel_steps_s2': round(a),
-            'motor_rev_s': f'{v / STEPS_PER_MOTOR_REV:.2f}', 'travel_steps': upper,
+            'motor_rev_s': f'{v / motor_steps_per_rev(j):.2f}', 'travel_steps': upper,
             'steps_per_unit': f'{j.steps_per_unit:g}',
         }
         return builder, record
