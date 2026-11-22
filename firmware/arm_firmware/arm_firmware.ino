@@ -91,7 +91,9 @@ const DriverConfig kDrivers[] = {
     // 2000 mA = 71% of rated.
     // Driver7's DIR pin is PA14, the SWD clock: once the firmware runs, flash over SWD with
     // "connect under reset" (or use USB DFU).
-    {"THETA", THETA, 7, DriverType::TMC5160, false, 2000, 8},  // 8 microsteps: 18:1 reduction
+    // 8 microsteps (not 16): the 18:1 gear makes steps fine anyway, and it doubles THETA's
+    // speed cap under kMaxRate. arm.yaml's THETA steps_per_unit and microsteps must match.
+    {"THETA", THETA, 7, DriverType::TMC5160, false, 2000, 8},
     // RatRig / LDO 57STH86-3004A NEMA 23, 345 oz-in, 3.0 A rated. The 5160's 0.075 ohm sense
     // resistor tops out near 2.4 A RMS.
     {"Z1", Z, 6, DriverType::TMC5160, false, 2000, 16},

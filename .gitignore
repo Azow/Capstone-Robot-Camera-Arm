@@ -4,3 +4,6 @@ log/
 .vscode/
 __pycache__/
 *.pyc
+
+# Claude Code worktree checkouts (not part of the repo)
+.claude/worktrees/
