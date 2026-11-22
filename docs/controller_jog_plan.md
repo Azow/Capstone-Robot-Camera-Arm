@@ -1,8 +1,10 @@
 # Controller jogging: plan
 
-Driving the arm live from an Xbox controller. Planning document: nothing here is built yet.
+Driving the arm live from an Xbox controller.
 Related decisions are in `control_system_decisions.md` (D-05 buffering, D-06 units on the PC,
-D-09 path streaming, D-32 stop layers). Status: **Proposed**, 2026-11-20.
+D-09 path streaming, D-32 stop layers). Status: **Built in simulation** (2026-11-22): build
+steps 3–7 and the keyboard pad. Not yet tried with the real controller (step 1) or on the
+real board (step 8). See "As built" at the end.
 
 ## 1. Goals
 
@@ -248,3 +250,41 @@ heading lock and limits can all be checked on screen.
 | J5 | ~~Which way is stick up?~~ Decided: always base +x. | |
 | J6 | ~~Jog on/off on the controller?~~ Decided: PC toggle (off at startup) plus the B lock. | |
 | J7 | ~~Automatic focus?~~ Decided: purely manual (RB/LB). | |
+
+## As built (2026-11-22)
+
+What exists, and where it differs from the plan above:
+
+- **`/arm/jog`** is `camera_path_interfaces/JogCommand`. `ArmStatus` gained `jog_enabled` and
+  `jogging`. `/arm/jog_enable` (SetBool) is the PC Jog toggle; the editor's Arm row has a
+  Jog on/off button, and Run on arm is refused while Jog is on.
+- **Jog maths:** `arm_bridge/jog.py` (tests: `arm_bridge/test/test_jog.py`). Accel limiting
+  interpolates the *joint* velocities toward the target with one shared fraction (same
+  effect as section 5 step 3: the direction is kept and every joint stays within its
+  `max_accel`). A joint the shared fraction didn't slow enough for a limit brakes on its own,
+  and no target ever passes a limit.
+- **Limits while jogging:** the tighter of `arm.yaml` and the URDF, so the reach ring and Z
+  travel hold even while `arm.yaml`'s limits are opened to ±1000 for the bench.
+- **Jog speed caps** are `jog_velocity` per joint in `arm.yaml`, with the section 7 values,
+  until the source of truth takes them. Full stick: x/y at R's cap, Z at Z's, pan at Yaw's,
+  tilt at Pitch's, focus at Focus's.
+- **Queue:** the bridge keeps `jog_lookahead / 20 ms` segments queued (3 at 60 ms) plus the
+  one playing, topping up after each `STATUS`. Underruns are counted and reported.
+- **B lock:** locking publishes zeros, so the bridge does an accel-limited stop. It does
+  *not* call `/arm/stop` (that is the board's fixed 100 ms ramp, harder than the accel
+  limits). Esc / Stop still sends `STOP`.
+- **Restart rule:** after Jog is switched on, after a Stop, and after an underrun or
+  watchdog stop, the bridge waits for an all-zero request before it starts a new jog.
+- **`arm_teleop`** (new package): `mapping.py` (logic, tests in `test/test_mapping.py`),
+  `teleop_node.py`, and `config/xbox.yaml`. Publishes `/arm/jog` on a 50 Hz timer (not on
+  every `/joy`), and `/arm_teleop/locked`. The YAML assumes Jazzy `joy_node`'s SDL layout
+  (axes LX LY RX RY LT RT; LB = 9, RB = 10). **Check it in step 1.**
+- **Keyboard pad** (`ros2 run arm_teleop keyboard_pad`): a window that publishes `/joy`
+  laid out from the same YAML, so the whole chain runs as it would with the controller.
+  W/S/A/D left stick, R/F triggers (Z up/down), arrows right stick, Q/E LB/RB, Space = B,
+  Shift = half deflection.
+- **Launch:** `ros2 launch camera_path_ik preview.launch.py arm:=fake jog:=keyboard`
+  (or `jog:=joy` for the controller through `joy_node`).
+- **At home** (R = 0) the wrist is on the inner edge of the reach ring, on Theta = 0's side
+  (base −x). Pushing straight at the Theta axis (+x from home) does nothing; move outward
+  or sideways first.

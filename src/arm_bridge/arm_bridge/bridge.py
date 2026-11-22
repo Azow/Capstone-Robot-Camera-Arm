@@ -12,6 +12,8 @@ from arm_bridge import protocol as p
 from arm_bridge.link import BoardLink, LinkError
 from arm_bridge.planner import PlanError, plan_run
 
+JOG_SEGMENT_US = 20000   # one jog step = one board segment
+
 RECONNECT_PERIOD = 1.0   # s between connection attempts
 MAX_SEGS_PER_POLL = 16   # so streaming never delays the STATUS poll (watchdog) for long
 DRIVERS_TIMEOUT = 3.0    # s per line: DRIVERS talks to every driver, the TMC2209s slowly
@@ -29,9 +31,23 @@ class Run:
     start_of: dict = field(default_factory=dict)   # SEG seq -> run time it starts, s
 
 
+@dataclass
+class Jog:
+    """A live jog in progress (docs/controller_jog_plan.md, section 5)."""
+    jogger: object             # arm_bridge.jog.Jogger, holding the commanded position
+    go_sent: bool = False
+    end_sent: bool = False     # every velocity reached zero; waiting for DONE
+    sent: int = 0
+    lowest_queue: int = None   # fewest segments left queued seen at a STATUS, once going
+
+
 class ArmBridge:
 
-    def __init__(self, config, port, log=print, clock=time.monotonic):
+    def __init__(self, config, port, log=print, clock=time.monotonic, jogger=None,
+                 jog_lookahead=0.06, jog_timeout=0.15):
+        """jogger: an arm_bridge.jog.Jogger for live jogging (None: jogging unavailable).
+        jog_lookahead: s of jog queued on the board (the lag, and the hiccup it rides out).
+        jog_timeout: s after which an unrefreshed jog request counts as all zeros."""
         self.config = config
         self.port = port
         self.log = log
@@ -44,6 +60,15 @@ class ArmBridge:
         self.progress = 0.0
         self.message = ''
         self._last_error = None
+        self._jogger = jogger
+        self.jog_lookahead = jog_lookahead
+        self.jog_timeout = jog_timeout
+        self.jog_enabled = False
+        self.jog = None                    # the jog in progress
+        self.jog_underruns = 0
+        self._jog_request = ((0.0,) * 6, -1e9)   # (values, clock time received)
+        self._jog_need_rest = True         # a new jog waits for an all-zero request first
+        self._queue_size = 0               # the board's segment queue, from HELLO
 
     # ----- connection --------------------------------------------------------
 
@@ -60,6 +85,7 @@ class ArmBridge:
                 raise LinkError(f'board speaks protocol {proto}, '
                                 f'arm_bridge speaks {p.PROTOCOL_VERSION}')
             board_max = int(hello.values.get('max_rate', 0))
+            self._queue_size = int(hello.values.get('queue', 0))
             for j in self.config.joints:
                 lo, hi = j.step_limits()
                 rate = j.max_rate()
@@ -82,6 +108,8 @@ class ArmBridge:
         self.board = {}
         if self.run:
             self.run = None
+        self.jog = None
+        self._jog_need_rest = True
         self._say(f'Lost the board: {reason}')
 
     def disconnect(self):
@@ -116,6 +144,7 @@ class ArmBridge:
             self._read_status()
             for event in self.link.take_events():
                 self._on_event(event)
+            self._jog_poll()
         except LinkError as e:
             self._disconnect(e)
 
@@ -159,6 +188,9 @@ class ArmBridge:
         self._say(message)
 
     def _on_event(self, event):
+        if self.jog:
+            self._on_jog_event(event)
+            return
         if event.name == p.DONE:
             message = self.run.done_message if self.run else 'Finished'
             if self.run:
@@ -241,8 +273,11 @@ class ArmBridge:
         return self._command('CLEAR')
 
     def stop(self):
-        was_running = self.run is not None
+        was_running = self.run is not None or self.jog is not None
         self.run = None
+        if self.jog:
+            self.jog = None
+            self._jog_need_rest = True   # don't start again while the stick is still held
         ok, message = self._command('STOP')
         if ok and was_running:
             self._say('Stopped')
@@ -309,6 +344,8 @@ class ArmBridge:
     def _check_can_move(self):
         if not self.link:
             return False, 'Not connected to the board'
+        if self.jog_enabled:
+            return False, 'Turn Jog off first'
         if self.run:
             return False, 'Already moving'
         try:
@@ -324,3 +361,110 @@ class ArmBridge:
         if b.get('homed') != '1':
             return False, 'Home the arm first'
         return True, 'OK'
+
+    # ----- live jogging (docs/controller_jog_plan.md) -----------------------
+
+    @property
+    def jog_available(self):
+        return self._jogger is not None
+
+    def set_jog_request(self, values):
+        """The latest jog request: 6 values, -1..1 (vx, vy, vz, pan, tilt, focus). Safe to
+        call from another thread: it only replaces one tuple."""
+        self._jog_request = (tuple(float(v) for v in values), self._clock())
+
+    def _current_request(self):
+        values, received = self._jog_request
+        if not self.jog_enabled or self._clock() - received > self.jog_timeout:
+            return (0.0,) * 6
+        return values
+
+    def set_jog_enabled(self, on):
+        """Jog on: /arm/jog requests move the arm. Off: a jog in progress ramps to a stop."""
+        if not on:
+            if self.jog_enabled:
+                self.jog_enabled = False
+                self._say('Jog off')
+            return True, 'OK'
+        if not self._jogger:
+            return False, 'Jogging is unavailable (arm_bridge could not load the arm geometry)'
+        if not self.link:
+            return False, 'Not connected to the board'
+        if self.run:
+            return False, 'Wait for the arm to stop first'
+        self.jog_enabled = True
+        self._jog_need_rest = True
+        self._say('Jog on')
+        return True, 'OK'
+
+    def _jog_depth(self):
+        """Segments to keep queued (not counting the one playing)."""
+        return max(2, round(self.jog_lookahead * 1e6 / JOG_SEGMENT_US))
+
+    def _jog_poll(self):
+        """Called every poll after STATUS: start, feed or finish a jog."""
+        request = self._current_request()
+        idle_request = not any(request)
+        if idle_request:
+            self._jog_need_rest = False
+        jog = self.jog
+        if jog is None:
+            if idle_request or self._jog_need_rest or self.run or not self.jog_enabled:
+                return
+            b = self.board
+            if b.get('state') != p.IDLE or b.get('enabled') != '1' or b.get('homed') != '1':
+                return
+            self._jogger.start(self.config.to_units(p.parse_positions(b['pos'])))
+            jog = self.jog = Jog(self._jogger)
+            self.message = 'Jogging'
+        if jog.end_sent:
+            return
+        queued = self._queue_size - self.link.free
+        if jog.go_sent:
+            jog.lowest_queue = queued if jog.lowest_queue is None else min(jog.lowest_queue,
+                                                                            queued)
+        depth = self._jog_depth()
+        sent_now = 0
+        while queued < depth and sent_now < MAX_SEGS_PER_POLL:
+            q = jog.jogger.step(request)
+            reply = self.link.request('SEG', JOG_SEGMENT_US, *self.config.to_steps(q))
+            if not reply.ok:
+                self.link.request('STOP')
+                self.jog = None
+                self._jog_need_rest = True
+                self._say(f'Jog stopped: the board refused a segment: '
+                          f'{reply.code} {reply.message}'.strip())
+                return
+            jog.sent += 1
+            sent_now += 1
+            queued = self._queue_size - self.link.free
+        if not jog.go_sent:
+            self.link.check('GO')
+            jog.go_sent = True
+        if idle_request and not jog.jogger.moving:
+            self.link.check('END')
+            jog.end_sent = True
+
+    def _on_jog_event(self, event):
+        jog = self.jog
+        self.jog = None
+        if event.name == p.DONE:
+            if jog.lowest_queue == 0:
+                self.log(f'Jog: the queue nearly ran dry ({jog.sent} segments); '
+                         'consider a longer jog_lookahead')
+            self.message = 'Jog on' if self.jog_enabled else 'Jog off'
+            return
+        if event.name not in (p.UNDERRUN, p.WATCHDOG, p.STOPPED, p.EVENT_FAULT):
+            self.jog = jog   # not about motion: keep going
+            return
+        self._jog_need_rest = True   # don't start again while the stick is still held
+        if event.name == p.UNDERRUN:
+            self.jog_underruns += 1
+            self._say(f'Jog stopped: the PC fell behind (queue ran empty, '
+                      f'{self.jog_underruns} so far). Raise jog_lookahead if it keeps happening.')
+        elif event.name == p.WATCHDOG:
+            self._say('Jog stopped: the board stopped hearing from the PC')
+        elif event.name == p.STOPPED:
+            self._say('Stopped')
+        else:
+            self._say(f'Board fault: {event.values.get("code", "?")}. Clear it and home again.')

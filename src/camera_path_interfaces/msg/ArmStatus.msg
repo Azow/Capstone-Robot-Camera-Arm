@@ -7,8 +7,10 @@ bool running       # a "Run on arm" is in progress
 float64 progress   # seconds into the run, including the move to the path's start
 float64 duration   # total seconds of the run
 string message     # latest news for the user: errors, "Path finished", ...
+bool jog_enabled   # live jogging (/arm/jog) is switched on (/arm/jog_enable)
+bool jogging       # a jog is moving the arm now
 
-# Per joint, in the board's order (Theta, Z, R, Yaw, Pitch). Empty if not connected.
+# Per joint, in the board's order (Theta, Z, R, Yaw, Pitch, Focus). Empty if not connected.
 string[] joint_names   # URDF names
 float64[] positions    # rad, or m for Z and R
 int32[] steps          # the board's raw step counts

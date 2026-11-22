@@ -11,7 +11,9 @@ row appears under the playback bar: motors on/off, Home, Run on arm, Stop, and
 the board's status. Play and the slider stay preview-only; only Run on arm
 moves the real arm, at the speed chosen in the dropdown when it is pressed.
 Its Manual jogging button opens a separate window (jog_panel.py) for moving
-one joint at a time, for testing and planning.
+one joint at a time, for testing and planning. Jog on/off switches live
+jogging from the controller (arm_teleop, docs/controller_jog_plan.md); Run on
+arm is refused while it's on.
 
 Table layout: even table rows are waypoint rows (one PathRow each), odd table
 rows sit between two waypoints and hold the segment-type dropdowns. The Speed
@@ -65,6 +67,7 @@ DEFAULT_PLAYBACK_SPEED = '1x'
 ARM_STATUS_TOPIC = '/arm/status'
 ARM_SERVICES = ('run', 'stop', 'home', 'clear', 'assume_homed')   # all Trigger
 ARM_ENABLE_SERVICE = '/arm/enable'
+ARM_JOG_ENABLE_SERVICE = '/arm/jog_enable'
 ARM_STALE_AFTER = 1.0       # s without an ArmStatus before the Arm row is greyed out
 STOP_COLOR = QColor(200, 30, 30)
 
@@ -170,6 +173,7 @@ class PathPanel(QMainWindow):
         self._arm_clients = {name: node.create_client(Trigger, f'/arm/{name}')
                              for name in ARM_SERVICES}
         self._arm_enable_client = node.create_client(SetBool, ARM_ENABLE_SERVICE)
+        self._arm_jog_client = node.create_client(SetBool, ARM_JOG_ENABLE_SERVICE)
         node.create_subscription(ArmStatus, ARM_STATUS_TOPIC, self._on_arm_status, 1)
         self._arm_status = None
         self._arm_heard = 0.0     # monotonic time of the last ArmStatus
@@ -793,13 +797,19 @@ class PathPanel(QMainWindow):
         self._stop_button.clicked.connect(lambda: self._arm_call('stop'))
         self._clear_button = QPushButton('Clear fault')
         self._clear_button.clicked.connect(lambda: self._arm_call('clear'))
+        self._live_jog_button = QPushButton('Jog on')
+        self._live_jog_button.setToolTip('Live jogging from the controller (or keyboard pad).\n'
+                                         'Path runs and manual jogging are refused while it\'s on.\n'
+                                         'The controller starts locked: press B to unlock.')
+        self._live_jog_button.clicked.connect(self._on_live_jog_clicked)
         self._jog_button = QPushButton('Manual jogging')
         self._jog_button.setToolTip('Open a window for moving one joint at a time\n'
                                     '(testing directions, steps per unit, limits)')
         self._jog_button.clicked.connect(self._open_jog_window)
         self._arm_label = QLabel('')
         self._arm_buttons = (self._motors_button, self._home_button, self._assume_button,
-                             self._run_button, self._stop_button, self._clear_button)
+                             self._run_button, self._live_jog_button, self._stop_button,
+                             self._clear_button)
 
         self._arm_row = QFrame()
         self._arm_row.setFrameShape(QFrame.StyledPanel)
@@ -851,7 +861,10 @@ class PathPanel(QMainWindow):
         self._motors_button.setEnabled(idle or (s.connected and s.state == 'FAULT'))
         self._home_button.setEnabled(idle and s.enabled)
         self._assume_button.setEnabled(idle)
-        self._run_button.setEnabled(idle and s.enabled and s.homed and not s.running)
+        self._run_button.setEnabled(idle and s.enabled and s.homed and not s.running
+                                    and not s.jog_enabled)
+        self._live_jog_button.setText('Jog off' if s.jog_enabled else 'Jog on')
+        self._live_jog_button.setEnabled(s.connected and (s.jog_enabled or not s.running))
         self._stop_button.setEnabled(s.connected)
         self._clear_button.setVisible(s.state == 'FAULT')
         self._clear_button.setEnabled(s.state == 'FAULT')
@@ -861,6 +874,10 @@ class PathPanel(QMainWindow):
         else:
             flags = [s.state, 'homed' if s.homed else 'not homed',
                      'motors on' if s.enabled else 'motors off']
+            if s.jogging:
+                flags.append('JOGGING')
+            elif s.jog_enabled:
+                flags.append('jog on')
             if s.running:
                 flags.append(f'{s.progress:.1f} s / {s.duration:.1f} s')
             state = ', '.join(flags)
@@ -870,6 +887,11 @@ class PathPanel(QMainWindow):
         on = not (self._arm_status and self._arm_status.enabled)
         self._arm_service_call(self._arm_enable_client, SetBool.Request(data=on),
                                'motors on' if on else 'motors off')
+
+    def _on_live_jog_clicked(self):
+        on = not (self._arm_status and self._arm_status.jog_enabled)
+        self._arm_service_call(self._arm_jog_client, SetBool.Request(data=on),
+                               'jog on' if on else 'jog off')
 
     def _arm_call(self, name):
         self._arm_service_call(self._arm_clients[name], Trigger.Request(), name.replace('_', ' '))

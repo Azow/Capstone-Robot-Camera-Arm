@@ -1,0 +1,30 @@
+# Xbox controller -> arm jog (docs/controller_jog_plan.md, section 3).
+#
+# Axis and button numbers are joy_node's on ROS 2 Jazzy (the SDL game-controller layout):
+#   axes:    0 left X, 1 left Y, 2 right X, 3 right Y, 4 LT, 5 RT
+#   buttons: 0 A, 1 B, 2 X, 3 Y, ..., 9 LB, 10 RB
+# Sticks read +1 at left / up. Triggers read +1 released and -1 fully pressed.
+# CHECK on the real pad with `ros2 topic echo /joy` (build step 1): the numbering differs
+# with joy_linux / xpad and over Bluetooth (xpadneo). The keyboard pad uses this file too.
+#
+# sign flips a direction; set them on the real arm.
+
+sticks:
+  x:     {axis: 1, sign: 1}    # left stick up = base +x
+  y:     {axis: 0, sign: 1}    # left stick left = base +y
+  pan:   {axis: 2, sign: 1}    # right stick left = turn counterclockwise (seen from above)
+  tilt:  {axis: 3, sign: 1}    # right stick up = Pitch +
+
+triggers:
+  rest: 1.0                    # reading when released
+  full: -1.0                   # reading when fully pressed
+  z_down: 4                    # LT
+  z_up: 5                      # RT
+
+buttons:
+  lock: 1                      # B: stop and lock / unlock
+  focus_far: 9                 # LB: toward infinity
+  focus_near: 10               # RB: toward close focus
+
+deadzone: 0.05                 # stick and trigger readings below this count as 0
+timeout: 0.15                  # s without /joy before locking (controller lost)

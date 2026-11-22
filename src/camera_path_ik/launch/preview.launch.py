@@ -8,6 +8,12 @@ arm:=fake or arm:=serial also runs arm_bridge, so the editor's Arm controls can
 run the path on the Python fake board or on the real board (port:=..., default
 /dev/octopus). RViz then shows the board's position as the solid arm and the
 preview as a see-through ghost.
+
+jog:=keyboard (with arm:=fake or arm:=serial) adds live jogging from the keyboard
+pad window, which stands in for the Xbox controller; jog:=joy reads the real
+controller through joy_node. Either way arm_teleop maps it to /arm/jog. Turn
+Jog on in the editor's Arm row (after Motors on and Set home here), then press
+B (Space on the keyboard pad) to unlock.
 """
 
 import os
@@ -66,7 +72,7 @@ def _arm_dependent_nodes(context, urdf_path, robot_description, sample_period, f
             executable='arm_bridge',
             name='arm_bridge',
             output='screen',
-            parameters=[{'port': port}],
+            parameters=[{'port': port, 'urdf_path': urdf_path}],
         ),
         # The ghost: the IK preview on its own model, with every frame prefixed
         # "preview/" and attached to base_link.
@@ -85,7 +91,26 @@ def _arm_dependent_nodes(context, urdf_path, robot_description, sample_period, f
             arguments=['--frame-id', 'base_link', '--child-frame-id', 'preview/base_link'],
         ),
     ]
+    actions += _jog_nodes(context)
     return actions
+
+
+def _jog_nodes(context):
+    """arm_teleop, fed by the keyboard pad or by joy_node (jog:=keyboard / jog:=joy)."""
+    jog = LaunchConfiguration('jog').perform(context)
+    if jog == 'none':
+        return []
+    nodes = [Node(package='arm_teleop', executable='teleop', name='arm_teleop',
+                  output='screen')]
+    if jog == 'keyboard':
+        nodes.append(Node(package='arm_teleop', executable='keyboard_pad', name='keyboard_pad',
+                          output='screen'))
+    else:
+        # autorepeat: keep publishing at 50 Hz while the sticks are held still, so
+        # arm_teleop's 0.15 s timeout only fires when the controller is really gone.
+        nodes.append(Node(package='joy', executable='joy_node', name='joy_node',
+                          parameters=[{'autorepeat_rate': 50.0, 'deadzone': 0.05}]))
+    return nodes
 
 
 def generate_launch_description():
@@ -115,6 +140,10 @@ def generate_launch_description():
             'arm', default_value='none', choices=['none', 'fake', 'serial'],
             description='Run paths on: none (preview only), fake (Python fake board), '
                         'or serial (the real board)'),
+        DeclareLaunchArgument(
+            'jog', default_value='none', choices=['none', 'keyboard', 'joy'],
+            description='Live jogging (needs arm:=fake or serial): keyboard (the keyboard '
+                        'pad window) or joy (the Xbox controller)'),
         DeclareLaunchArgument(
             'port', default_value='/dev/octopus',
             description='Serial port of the board, for arm:=serial'),

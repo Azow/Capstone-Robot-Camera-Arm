@@ -30,6 +30,7 @@ class JointConfig:
     max_velocity: float
     max_accel: float
     microsteps: int = 16   # must match the sketch; steps_per_unit already includes it
+    jog_velocity: float = 0.0   # live jogging's speed cap (0: this joint can't jog)
 
     @property
     def unit(self):

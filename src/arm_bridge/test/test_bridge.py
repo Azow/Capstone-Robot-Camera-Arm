@@ -319,3 +319,82 @@ def test_bridge_enables_boards_without_drivers(config, board):
     assert bridge.enable(True) == (True, 'OK')
     bridge.poll()
     assert bridge.board.get('enabled') == '1'
+
+
+# ----- live jogging -------------------------------------------------------------
+
+def _jogging_bridge(config, link):
+    camera_path_ik = pytest.importorskip('camera_path_ik.arm_model')
+    from arm_bridge.jog import JogGeometry, Jogger, jog_limits
+    urdf = Path(__file__).resolve().parents[2] / 'arm_description_v2' / 'urdf' / 'camera_arm_v2.urdf'
+    model = camera_path_ik.ArmModel.from_urdf(urdf.read_text())
+    jogger = Jogger(JogGeometry.from_model(model), jog_limits(config, model), 0.02)
+    bridge = ArmBridge(config, link, log=lambda m: None, jogger=jogger)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    bridge.enable(True)
+    bridge.assume_homed()
+    _poll_until(bridge, lambda: bridge.board.get('homed') == '1')
+    return bridge
+
+
+def _poll_for(bridge, seconds, request=None):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if request is not None:
+            bridge.set_jog_request(request)
+        bridge.poll()
+        time.sleep(0.02)
+
+
+def test_bridge_jogs_live_and_stops_when_released(config, board):
+    bridge = _jogging_bridge(config, board)
+    bridge.set_jog_request([0, 0, 1, 0, 0, 0])
+    _poll_for(bridge, 0.1)
+    assert bridge.jog is None                     # Jog is off: requests are ignored
+    assert bridge.set_jog_enabled(True)[0]
+    assert bridge.start_run([0.0], [[0.0] * 6]) == (False, 'Turn Jog off first')
+
+    _poll_for(bridge, 0.05, [0] * 6)              # sticks at rest after switching on
+    _poll_for(bridge, 1.0, [0, 0, 1, 0, 0, 0])    # Z up
+    assert bridge.jog is not None and bridge.board['state'] == p.RUNNING
+    z = bridge.positions[1]
+    assert z > -0.3 + 0.05                        # 0.1 m/s after 0.33 s of ramp
+    _poll_for(bridge, 1.0, [0, 0, 0, 0, 0, 0])    # let go: ramps down, END, DONE
+    assert bridge.jog is None and bridge.board['state'] == p.IDLE
+    assert bridge.jog_underruns == 0
+    assert bridge.positions[1] - z < 0.03         # stopped within its braking distance
+
+    assert bridge.set_jog_enabled(False)[0]
+    assert bridge.start_run([0.0], [bridge.positions])[0]
+
+
+def test_bridge_jog_stops_when_requests_stop_coming(config, board):
+    bridge = _jogging_bridge(config, board)
+    bridge.set_jog_enabled(True)
+    _poll_for(bridge, 0.05, [0] * 6)
+    _poll_for(bridge, 0.5, [1, 0, 0, 0, 0, 0])
+    assert bridge.jog is not None
+    _poll_for(bridge, 1.0)                        # no more requests: times out, ramps down
+    assert bridge.jog is None and bridge.board['state'] == p.IDLE
+
+
+def test_bridge_jog_waits_for_rest_after_a_stop(config, board):
+    bridge = _jogging_bridge(config, board)
+    bridge.set_jog_enabled(True)
+    _poll_for(bridge, 0.05, [0] * 6)
+    _poll_for(bridge, 0.3, [0, 1, 0, 0, 0, 0])
+    assert bridge.jog is not None
+    assert bridge.stop()[0]
+    _poll_for(bridge, 0.4, [0, 1, 0, 0, 0, 0])    # stick still held after Esc
+    assert bridge.jog is None
+    _poll_for(bridge, 0.1, [0] * 6)
+    _poll_for(bridge, 0.2, [0, 1, 0, 0, 0, 0])    # released and pushed again
+    assert bridge.jog is not None
+
+
+def test_bridge_jog_starts_locked_until_the_stick_is_at_rest(config, board):
+    bridge = _jogging_bridge(config, board)
+    bridge.set_jog_request([1, 0, 0, 0, 0, 0])
+    bridge.set_jog_enabled(True)
+    _poll_for(bridge, 0.3, [1, 0, 0, 0, 0, 0])    # held while Jog was switched on
+    assert bridge.jog is None

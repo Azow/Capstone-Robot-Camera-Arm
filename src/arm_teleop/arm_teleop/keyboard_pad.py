@@ -1,0 +1,276 @@
+"""Keyboard pad: stands in for the Xbox controller, for testing jogging without one.
+
+A small window that publishes sensor_msgs/Joy on /joy at 50 Hz, laid out like the real pad
+(axis and button numbers from the same mapping file arm_teleop reads, so they always agree).
+Everything downstream (arm_teleop's lock and trigger handling, arm_bridge's jog) runs exactly
+as it would with the controller. Keys work while the window has focus; clicking elsewhere
+releases everything.
+
+    W / S        left stick up / down      wrist +x / -x
+    A / D        left stick left / right   wrist +y / -y
+    R / F        RT / LT                   Z up / down
+    Arrows       right stick               pan (left/right), tilt (up/down)
+    Q / E        LB / RB                   focus toward infinity / close
+    Space        B                         lock / unlock
+    Shift        (held)                    sticks and triggers at half deflection
+"""
+
+import signal
+import sys
+import time
+
+import rclpy
+from camera_path_interfaces.msg import ArmStatus
+from python_qt_binding.QtCore import QPointF, QRectF, Qt, QTimer
+from python_qt_binding.QtGui import QColor, QFont, QPainter, QPen
+from python_qt_binding.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Joy
+from std_msgs.msg import Bool
+
+from arm_teleop.mapping import Mapping
+from arm_teleop.teleop_node import LOCKED_TOPIC, default_mapping
+
+RATE = 50.0          # Hz, like joy_node with autorepeat_rate 50
+STALE = 1.0          # s without a message before a status is shown as unknown
+FINE = 0.5           # deflection with Shift held
+LATCHED_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                         reliability=ReliabilityPolicy.RELIABLE)
+
+# key -> (control, direction)
+KEYS = {
+    Qt.Key_W: ('x', 1), Qt.Key_S: ('x', -1),
+    Qt.Key_A: ('y', 1), Qt.Key_D: ('y', -1),
+    Qt.Key_Left: ('pan', 1), Qt.Key_Right: ('pan', -1),
+    Qt.Key_Up: ('tilt', 1), Qt.Key_Down: ('tilt', -1),
+    Qt.Key_R: ('z_up', 1), Qt.Key_F: ('z_down', 1),
+    Qt.Key_Q: ('focus_far', 1), Qt.Key_E: ('focus_near', 1),
+    Qt.Key_Space: ('lock', 1),
+}
+
+HELP = ('<b>W A S D</b> wrist x/y &nbsp; <b>R / F</b> Z up/down &nbsp; '
+        '<b>arrows</b> pan/tilt<br><b>Q / E</b> focus far/near &nbsp; '
+        '<b>Space</b> = B (lock/unlock) &nbsp; <b>Shift</b> half speed')
+
+
+class PadView(QWidget):
+    """Draws the pad: two sticks, two triggers, the shoulder buttons and B."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.state = {}
+        self.setMinimumSize(420, 190)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        s = self.state
+        w = self.width()
+        fg = self.palette().windowText().color()
+        on = QColor(40, 140, 220)
+
+        def stick(cx, cy, horizontal, vertical, label):
+            r = 42
+            p.setPen(QPen(fg, 1.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), r, r)
+            p.setBrush(on)
+            p.setPen(Qt.NoPen)
+            # Stick left = +horizontal, up = +vertical.
+            p.drawEllipse(QPointF(cx - horizontal * r * 0.8, cy - vertical * r * 0.8), 9, 9)
+            p.setPen(fg)
+            p.drawText(QRectF(cx - 60, cy + r + 4, 120, 18), Qt.AlignCenter, label)
+
+        def bar(x, y, value, label):
+            p.setPen(QPen(fg, 1.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(x, y, 26, 70))
+            p.setPen(Qt.NoPen)
+            p.setBrush(on)
+            p.drawRect(QRectF(x, y + 70 * (1 - value), 26, 70 * value))
+            p.setPen(fg)
+            p.drawText(QRectF(x - 20, y - 20, 66, 18), Qt.AlignCenter, label)
+
+        def button(x, y, down, label, color=on):
+            p.setPen(QPen(fg, 1.2))
+            p.setBrush(color if down else Qt.NoBrush)
+            p.drawRoundedRect(QRectF(x, y, 56, 22), 6, 6)
+            p.setPen(fg)
+            p.drawText(QRectF(x, y, 56, 22), Qt.AlignCenter, label)
+
+        bar(20, 40, s.get('z_down', 0), 'LT (F)')
+        bar(w - 46, 40, s.get('z_up', 0), 'RT (R)')
+        button(64, 8, s.get('focus_far'), 'LB (Q)')
+        button(w - 120, 8, s.get('focus_near'), 'RB (E)')
+        stick(w * 0.3, 100, s.get('y', 0), s.get('x', 0), 'move (WASD)')
+        stick(w * 0.7, 100, s.get('pan', 0), s.get('tilt', 0), 'pan / tilt (arrows)')
+        button(w / 2 - 28, 150, s.get('lock'), 'B (Space)', QColor(200, 50, 50))
+        p.end()
+
+
+class KeyboardPad(QWidget):
+
+    def __init__(self, node, mapping):
+        super().__init__()
+        self._node = node
+        self._m = mapping
+        self._pub = node.create_publisher(Joy, '/joy', 10)
+        node.create_subscription(Bool, LOCKED_TOPIC, self._on_locked, LATCHED_QOS)
+        node.create_subscription(ArmStatus, '/arm/status', self._on_status, 1)
+        self._held = {}            # control -> set of directions held
+        self._fine = False
+        self._locked = None
+        self._locked_heard = 0.0
+        self._status = None
+        self._status_heard = 0.0
+
+        self.setWindowTitle('Keyboard pad')
+        self.setFocusPolicy(Qt.StrongFocus)
+        layout = QVBoxLayout(self)
+        self._lock_label = QLabel()
+        font = QFont()
+        font.setPointSize(13)
+        font.setBold(True)
+        self._lock_label.setFont(font)
+        self._lock_label.setAlignment(Qt.AlignCenter)
+        self._arm_label = QLabel()
+        self._arm_label.setAlignment(Qt.AlignCenter)
+        self._arm_label.setWordWrap(True)
+        self._view = PadView()
+        help_label = QLabel(HELP)
+        help_label.setAlignment(Qt.AlignCenter)
+        for widget in (self._lock_label, self._arm_label, self._view, help_label):
+            layout.addWidget(widget)
+        self._show_status()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(round(1000 / RATE))
+
+    # ----- keys --------------------------------------------------------------
+
+    def keyPressEvent(self, event):
+        self._fine = bool(event.modifiers() & Qt.ShiftModifier)
+        control = KEYS.get(event.key())
+        if control and not event.isAutoRepeat():
+            self._held.setdefault(control[0], set()).add(control[1])
+        elif not control:
+            super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        self._fine = bool(event.modifiers() & Qt.ShiftModifier)
+        control = KEYS.get(event.key())
+        if control and not event.isAutoRepeat():
+            self._held.get(control[0], set()).discard(control[1])
+        elif not control:
+            super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self._held.clear()        # never leave a key "held" when the window loses focus
+        super().focusOutEvent(event)
+
+    def _value(self, control):
+        held = self._held.get(control, ())
+        v = float(sum(held))
+        return v * (FINE if self._fine else 1.0)
+
+    # ----- publishing ----------------------------------------------------------
+
+    def _controls(self):
+        c = {name: self._value(name) for name in ('x', 'y', 'pan', 'tilt', 'z_up', 'z_down')}
+        for name in ('focus_far', 'focus_near', 'lock'):
+            c[name] = bool(self._held.get(name))
+        return c
+
+    def _joy(self, c):
+        m = self._m
+        size = 1 + max([m.z_down, m.z_up] + [a for a, _ in m.sticks.values()])
+        axes = [0.0] * size
+        for name in ('x', 'y', 'pan', 'tilt'):
+            axis, sign = m.sticks[name]
+            axes[axis] = sign * c[name]       # so arm_teleop reads back c[name]
+        for name, axis in (('z_down', m.z_down), ('z_up', m.z_up)):
+            axes[axis] = m.trigger_rest + (m.trigger_full - m.trigger_rest) * c[name]
+        buttons = [0] * (1 + max(m.lock, m.focus_far, m.focus_near))
+        buttons[m.lock] = int(c['lock'])
+        buttons[m.focus_far] = int(c['focus_far'])
+        buttons[m.focus_near] = int(c['focus_near'])
+        msg = Joy()
+        msg.header.stamp = self._node.get_clock().now().to_msg()
+        msg.axes = axes
+        msg.buttons = buttons
+        return msg
+
+    def _tick(self):
+        if not rclpy.ok():           # ROS shut down (launch stopping): close the window
+            QApplication.quit()
+            return
+        rclpy.spin_once(self._node, timeout_sec=0)
+        c = self._controls()
+        self._pub.publish(self._joy(c))
+        self._view.state = c
+        self._view.update()
+        self._show_status()
+
+    # ----- status ----------------------------------------------------------------
+
+    def _on_locked(self, msg):
+        self._locked = msg.data
+        self._locked_heard = time.monotonic()
+
+    def _on_status(self, msg):
+        self._status = msg
+        self._status_heard = time.monotonic()
+
+    def _show_status(self):
+        now = time.monotonic()
+        if self._locked is None:
+            text, color = 'arm_teleop not running', 'gray'
+        elif self._locked:
+            text, color = 'LOCKED: press Space (B) to unlock', '#c83232'
+        else:
+            text, color = 'UNLOCKED: driving', '#228b22'
+        self._lock_label.setText(text)
+        self._lock_label.setStyleSheet(f'color: {color}')
+        s = self._status
+        if s is None or now - self._status_heard > STALE:
+            arm = 'arm_bridge not heard from'
+        elif not s.connected:
+            arm = 'arm_bridge: not connected to the board'
+        else:
+            steps = []
+            if not s.enabled:
+                steps.append('Motors on')
+            if not s.homed:
+                steps.append('Set home here')
+            if not s.jog_enabled:
+                steps.append('Jog on')
+            todo = (' In the editor\'s Arm row: ' + ', then '.join(steps) + '.') if steps else ''
+            state = 'jogging' if s.jogging else ('Jog on' if s.jog_enabled else 'Jog off')
+            arm = f'Arm: {s.state}, {state}.{todo}'
+            if s.message:
+                arm += f'  ({s.message})'
+        self._arm_label.setText(arm)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = rclpy.create_node('keyboard_pad')
+    node.declare_parameter('mapping', default_mapping())
+    mapping = Mapping.load(node.get_parameter('mapping').value)
+    app = QApplication(sys.argv)
+    pad = KeyboardPad(node, mapping)
+    pad.show()
+    pad.activateWindow()
+    # Let Ctrl+C / launch shutdown close the window (as the editor panel does).
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    exit_code = app.exec_()
+    node.destroy_node()
+    rclpy.try_shutdown()
+    sys.exit(exit_code)
+
+
+if __name__ == '__main__':
+    main()

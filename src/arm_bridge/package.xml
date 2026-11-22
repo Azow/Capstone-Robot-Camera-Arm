@@ -15,6 +15,8 @@
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>python3-serial</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>camera_path_ik</exec_depend>
+  <exec_depend>arm_description_v2</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

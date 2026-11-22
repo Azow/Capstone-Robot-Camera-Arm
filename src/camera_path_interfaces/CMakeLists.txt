@@ -11,8 +11,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PathIkStatus.msg"
   "msg/PlaybackState.msg"
   "msg/ArmStatus.msg"
+  "msg/JogCommand.msg"
   "srv/MoveJoint.srv"
-  DEPENDENCIES geometry_msgs
+  DEPENDENCIES geometry_msgs builtin_interfaces
 )
 
 ament_export_dependencies(rosidl_default_runtime)
