@@ -7,7 +7,7 @@
 #   FOCUS   NEMA 14, 0.6 A
 #   THETA   StepperOnline 23HS22-2804S NEMA 23, 1.26 N*m, 2.8 A
 #   R       Lin Engineering X5718-077-20 NEMA 23, 467 oz-in, 2.0 A
-#   THETA and R transmissions are still guessed (see their entries below).
+#   THETA runs at 8 microsteps (18:1 reduction); the R transmission is still guessed.
 # Change them here and restart arm_bridge; no re-flashing needed (but a different step
 # angle or microstep setting must match the sketch).
 #
@@ -27,9 +27,11 @@
 # attached, and max_velocity raised to just under the board's 40000 steps/s cap.
 # Restore with: git checkout src/arm_bridge/config/arm.yaml
 joints:
-  # 23HS22-2804S NEMA 23 (1.8 deg). 200 steps/rev x 16 microsteps x 5:1 / 2 pi: the 5:1 is GUESSED.
-  - {name: THETA, urdf_name: Theta, steps_per_unit: 2546.48, home: 0.0,
-     min: -1000.0, max: 1000.0, max_velocity: 14.0, max_accel: 2.0}
+  # 23HS22-2804S NEMA 23 (1.8 deg). 200 steps/rev x 8 microsteps x 18:1 / 2 pi.
+  # 8 microsteps (not 16) so the board's 40000 steps/s cap allows ~500 deg/s at theta.
+  # max_velocity: just under the cap (7.9 rad/s).
+  - {name: THETA, urdf_name: Theta, steps_per_unit: 4583.66, home: 0.0,
+     min: -1000.0, max: 1000.0, max_velocity: 7.5, max_accel: 2.0}
   # NEMA 23 (1.8 deg). 200 x 16 / 0.040 m per rev: GT2 belt, 20-tooth pulley is still a GUESS.
   # Rests at the bottom (D-27).
   - {name: Z, urdf_name: Z, steps_per_unit: 80000.0, home: -0.3,
