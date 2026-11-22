@@ -1,6 +1,7 @@
 # Joint units <-> motor steps, and the limits arm_bridge enforces (D-06).
 #
-# Motors (D-14), all 1.8 deg = 200 steps/rev, 16 microsteps (set in the firmware sketch):
+# Motors (D-14), all 1.8 deg = 200 steps/rev, 16 microsteps except THETA at 8 (set in the
+# firmware sketch; each joint's `microsteps` below must match it):
 #   Z1/Z2   RatRig / LDO NEMA 23, 345 oz-in, 3.0 A
 #   YAW     17HS4401 NEMA 17, 1.5 A
 #   PITCH   17HS4401 NEMA 17, 1.5 A (two in the CAD, one per side)
@@ -14,6 +15,7 @@
 # Listed in the board's joint order: THETA Z R YAW PITCH FOCUS.
 #   urdf_name       joint name in camera_arm_v2.urdf and on /joint_states. FOCUS (the lens
 #                   focus ring) isn't in the URDF; camera_path_ik sends it as "Focus".
+#   microsteps      optional, default 16; must match the sketch (only used for display)
 #   steps_per_unit  motor steps (with microstepping) per rad, or per m for Z and R. For FOCUS,
 #                   per rad of the lens's focus ring (not the motor shaft).
 #   home            joint position the board calls step 0, rad or m. For now (no homing yet)
@@ -27,9 +29,11 @@
 # attached, and max_velocity raised to just under the board's 40000 steps/s cap.
 # Restore with: git checkout src/arm_bridge/config/arm.yaml
 joints:
-  # 23HS22-2804S NEMA 23 (1.8 deg). 200 steps/rev x 16 microsteps x 5:1 / 2 pi: the 5:1 is GUESSED.
-  - {name: THETA, urdf_name: Theta, steps_per_unit: 2546.48, home: 0.0,
-     min: -1000.0, max: 1000.0, max_velocity: 14.0, max_accel: 2.0}
+  # 23HS22-2804S NEMA 23 (1.8 deg). 200 steps/rev x 8 microsteps x 360/20 / 2 pi: 20-tooth
+  # motor gear on a 360-tooth ring (18:1, measured 2026-11-14). 8 microsteps (2026-11-14) to
+  # double the speed cap. max_velocity: just under the board's 40000 steps/s cap (7.91 rad/s).
+  - {name: THETA, urdf_name: Theta, steps_per_unit: 4583.66, microsteps: 8, home: 0.0,
+     min: -1000.0, max: 1000.0, max_velocity: 7.9, max_accel: 2.0}
   # NEMA 23 (1.8 deg). 200 x 16 / 0.040 m per rev: GT2 belt, 20-tooth pulley is still a GUESS.
   # Rests at the bottom (D-27).
   - {name: Z, urdf_name: Z, steps_per_unit: 80000.0, home: -0.3,

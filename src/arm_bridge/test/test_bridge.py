@@ -134,8 +134,8 @@ def test_plan_moves_to_start_then_follows_path(config):
 
 def test_plan_refuses_a_path_that_is_too_fast(config):
     times = [0.0, 0.02]
-    path = [[0.0, 0.4, 0.3, 0.0, 0.0, 0.0], [0.1, 0.4, 0.3, 0.0, 0.0, 0.0]]   # Theta at 5 rad/s
-    with pytest.raises(PlanError, match='Theta needs 5.000 rad/s'):
+    path = [[0.0, 0.4, 0.3, 0.0, 0.0, 0.0], [0.2, 0.4, 0.3, 0.0, 0.0, 0.0]]   # Theta at 10 rad/s
+    with pytest.raises(PlanError, match='Theta needs 10.000 rad/s'):
         plan_run(config, [0] * 6, times, path)
 
 

@@ -243,7 +243,7 @@ than RMS, 2.0 A RMS is near its limit, so watch motor temperature.
 
 | Joint | Motor | Rated current | Step angle | Microsteps | Transmission | Steps per unit |
 |---|---|---|---|---|---|---|
-| Theta | StepperOnline 23HS22-2804S NEMA 23, 1.26 N·m (178 oz-in), 0.9 Ω, 2.5 mH | 2.8 A (run 2.0 A RMS) | 1.8° | 16 | TBD (arm.yaml guesses 5:1) | TBD per rad |
+| Theta | StepperOnline 23HS22-2804S NEMA 23, 1.26 N·m (178 oz-in), 0.9 Ω, 2.5 mH | 2.8 A (run 2.0 A RMS) | 1.8° | 8 | Gear: 20-tooth motor gear to a 360-tooth ring, 18:1 | 4583.7 per rad |
 | Z1 / Z2 | RatRig / LDO NEMA 23 (57STH86-3004A), 345 oz-in | 3.0 A (run 2.0 A RMS) | 1.8° | 16 | TBD (arm.yaml guesses GT2, 20-tooth pulley) | TBD per m |
 | R | Lin Engineering X5718-077-20 NEMA 23, 467 oz-in, 2.3 Ω, bipolar | 2.0 A (run 1.5 A RMS) | 1.8° | 16 | TBD (arm.yaml guesses GT2, 20-tooth pulley) | TBD per m |
 | Yaw | 17HS4401 NEMA 17, 40 N·cm | 1.5 A (run 1.1 A RMS) | 1.8° | 16 | GT3 belt: 20-tooth motor pulley (McMaster 3764N128) to a 277-tooth ring, 13.85:1 | 7053.7 per rad |

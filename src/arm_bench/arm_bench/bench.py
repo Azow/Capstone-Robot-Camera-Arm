@@ -21,7 +21,12 @@ from arm_bench import profile, results, stall
 BOARD_MAX_RATE = 40000      # steps/s, the firmware's kMaxRate
 MAX_TEST_RATE = 38000       # steps/s; headroom for rounding to whole steps per segment
 WIDE_STEPS = 200_000_000    # board soft limits, steps either side of 0: effectively none
-STEPS_PER_MOTOR_REV = 200 * 16   # 1.8 deg motors at 16 microsteps (arm.yaml, firmware)
+FULL_STEPS_PER_REV = 200    # 1.8 deg motors (arm.yaml, firmware)
+
+
+def motor_rev_s(joint, steps_s):
+    """Steps/s -> motor shaft rev/s, using the joint's microstep setting (arm.yaml)."""
+    return steps_s / (FULL_STEPS_PER_REV * joint.microsteps)
 TEST_DONE = 'Test finished'
 DRIVERS_TIMEOUT = 3.0
 SEEK_SLACK = 5.0            # s past a stall seek's longest possible time before giving up
@@ -385,7 +390,7 @@ class Bench:
             'joint': j.name, 'speed': f'{speed:g}', 'accel': f'{accel:g}', 'unit': unit(j),
             'travel': f'{steps_to_display(j, upper):.2f}', 'cycles': cycles,
             'pause_s': f'{pause:g}', 'speed_steps_s': round(v), 'accel_steps_s2': round(a),
-            'motor_rev_s': f'{v / STEPS_PER_MOTOR_REV:.2f}', 'travel_steps': upper,
+            'motor_rev_s': f'{motor_rev_s(j, v):.2f}', 'travel_steps': upper,
             'steps_per_unit': f'{j.steps_per_unit:g}',
         }
         return builder, record

@@ -29,6 +29,7 @@ class JointConfig:
     max: float
     max_velocity: float
     max_accel: float
+    microsteps: int = 16   # must match the sketch; steps_per_unit already includes it
 
     @property
     def unit(self):
@@ -62,7 +63,8 @@ class ArmConfig:
     def load(cls, path):
         with open(path) as f:
             data = yaml.safe_load(f)
-        return cls([JointConfig(**{k: (v if k in ('name', 'urdf_name') else float(v))
+        kind = {'name': str, 'urdf_name': str, 'microsteps': int}
+        return cls([JointConfig(**{k: kind.get(k, float)(v)
                                    for k, v in j.items()}) for j in data['joints']])
 
     @property
