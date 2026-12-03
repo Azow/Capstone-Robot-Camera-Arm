@@ -10,6 +10,7 @@ test can use it.
     j = cfg.joint('THETA')
     j.steps_per_unit, j.min, j.max, j.continuous, j.drivers, j.unit
     j.to_steps(x), j.to_units(s), j.step_limits(), j.max_rate()
+    cfg.jog.lateral.speed, cfg.jog.z.accel, ...   # live jogging's camera limits (None: none)
 
 `JointConfig.min/max` are the limits the planner, jogging and the board use. For a continuous
 joint those are home +/- WIDE_STEPS (effectively none); the yaml's own min/max are kept in
@@ -65,7 +66,6 @@ class JointConfig:
     max_accel: float
     microsteps: int = 16
     motor_steps_per_rev: int = 3200   # full_steps_per_rev x microsteps
-    jog_velocity: float = 0.0   # live jogging's speed cap (0: this joint can't jog)
     kind: str = 'revolute'
     continuous: bool = False
     limit_min: float = None     # the yaml's min/max (default: min/max)
@@ -103,10 +103,31 @@ class JointConfig:
         return math.ceil(self.max_velocity * abs(self.steps_per_unit) * 1.1 + 100)
 
 
+@dataclass(frozen=True)
+class JogAxis:
+    speed: float           # full stick, unit/s
+    accel: float           # unit/s^2
+
+
+JOG_AXES = ('lateral', 'z', 'pan', 'tilt', 'focus')
+
+
+@dataclass(frozen=True)
+class JogConfig:
+    """Live jogging's limits, on the camera rather than the joints (the yaml's `jog:`)."""
+    lateral: JogAxis       # wrist x/y, m/s: one limit on the velocity vector
+    z: JogAxis             # camera height, m/s
+    pan: JogAxis           # camera heading, rad/s
+    tilt: JogAxis          # Pitch, rad/s
+    focus: JogAxis         # focus ring, rad/s
+
+
 class ArmConfig:
 
-    def __init__(self, joints, lens=None, full_steps_per_rev=200, path=None, lens_path=None):
+    def __init__(self, joints, lens=None, full_steps_per_rev=200, path=None, lens_path=None,
+                 jog=None):
         self.joints = list(joints)
+        self.jog = jog
         self.lens = lens or {}
         self.full_steps_per_rev = full_steps_per_rev
         self.path = path
@@ -233,6 +254,9 @@ def _joint(name, raw, full_steps, lens):
             raise ConfigError(f'{name}: missing {key}')
         return raw[key]
 
+    if 'jog_velocity' in raw:
+        raise ConfigError(f'{name}: jog_velocity is gone; jogging\'s limits are in the '
+                          'top-level jog: section now')
     kind = raw.get('kind', 'revolute')
     if kind not in KINDS:
         raise ConfigError(f'{name}: kind {kind!r} is not one of {tuple(KINDS)}')
@@ -278,8 +302,29 @@ def _joint(name, raw, full_steps, lens):
         min=eff_lo, max=eff_hi, max_velocity=float(need('max_velocity')),
         max_accel=float(need('max_accel')), microsteps=microsteps,
         motor_steps_per_rev=full_steps * microsteps,
-        jog_velocity=float(raw.get('jog_velocity', 0.0)), kind=kind, continuous=continuous,
+        kind=kind, continuous=continuous,
         limit_min=lo, limit_max=hi, transmission=dict(raw['transmission']), drivers=drivers)
+
+
+def _jog(raw):
+    """The `jog:` section (None if there is none: live jogging is then unavailable)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError('jog: must be a mapping of ' + ', '.join(JOG_AXES))
+    unknown = sorted(set(raw) - set(JOG_AXES))
+    if unknown:
+        raise ConfigError(f'jog: unknown {", ".join(unknown)} (expected {", ".join(JOG_AXES)})')
+    axes = {}
+    for name in JOG_AXES:
+        a = raw.get(name)
+        if not isinstance(a, dict) or 'speed' not in a or 'accel' not in a:
+            raise ConfigError(f'jog: {name} needs speed and accel')
+        speed, accel = float(a['speed']), float(a['accel'])
+        if not (speed > 0 and accel > 0):
+            raise ConfigError(f'jog: {name} speed and accel must be above 0')
+        axes[name] = JogAxis(speed, accel)
+    return JogConfig(**axes)
 
 
 def parse(data, base_dir, path=None, board_joints=None):
@@ -306,7 +351,7 @@ def parse(data, base_dir, path=None, board_joints=None):
     if dup:
         raise ConfigError(f'driver names must be unique, repeated: {", ".join(dup)}')
 
-    cfg = ArmConfig(joints, lens, full_steps, path, lens_file)
+    cfg = ArmConfig(joints, lens, full_steps, path, lens_file, jog=_jog(data.get('jog')))
     if board_joints is not None:
         cfg.check_order(board_joints)
     return cfg

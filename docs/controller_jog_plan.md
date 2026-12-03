@@ -97,7 +97,8 @@ Every 20 ms (the existing `poll_period`):
    Z, Pitch and Focus map straight through. (Signs and Theta's zero direction come from
    `ArmModel`; the formulas here are written for x along Theta = 0 and Yaw turning the same
    way as Theta.)
-3. **Limit acceleration using the joint limits.** At a given position the joint velocities
+3. *(Superseded 2026-12-02 by camera-frame limits, see the end of this document.)*
+   **Limit acceleration using the joint limits.** At a given position the joint velocities
    are linear in the base-frame velocity. So the bridge moves the commanded velocity toward the
    request by the largest fraction (0..1) that keeps **every** joint within its `max_accel` and
    jog speed cap. Using one fraction for all joints keeps the direction exact. No separate x/y
@@ -170,6 +171,8 @@ all feed the same queue.
 - **Yaw range:** set in the source of truth later. Heading lock uses up Yaw range whenever Theta
   turns, so Yaw needs at least Theta's range plus the pan range. If Yaw hits its limit, sideways
   motion in that direction stops.
+- *(Superseded 2026-12-02: the per-joint caps are gone; jogging's limits are on the camera,
+  `jog:` in `arm.yaml`. See "Camera-frame limits" at the end.)*
 - **Jog speed caps** (new, per joint, lower than `max_velocity`): `max_velocity` is currently
   the bench spin-test maximum (e.g. Theta 7.5 rad/s). With the current `max_accel` that takes
   3.75 s to reach and 14 rad to stop from, which is far too much to steer by hand. The caps
@@ -265,8 +268,8 @@ What exists, and where it differs from the plan above:
   and no target ever passes a limit.
 - **Limits while jogging:** the tighter of `arm.yaml` and the URDF, so the reach ring and Z
   travel hold even while `arm.yaml`'s limits are opened to ±1000 for the bench.
-- **Jog speed caps** are `jog_velocity` per joint in `arm.yaml`, with the section 7 values,
-  until the source of truth takes them. Full stick: x/y at R's cap, Z at Z's, pan at Yaw's,
+- **Jog speed caps** were `jog_velocity` per joint in `arm.yaml` (replaced 2026-12-02 by
+  the camera-frame limits below). Full stick: x/y at R's cap, Z at Z's, pan at Yaw's,
   tilt at Pitch's, focus at Focus's.
 - **Queue:** the bridge keeps `jog_lookahead / 20 ms` segments queued (3 at 60 ms) plus the
   one playing, topping up after each `STATUS`. Underruns are counted and reported.
@@ -288,3 +291,77 @@ What exists, and where it differs from the plan above:
 - **At home** (R = 0) the wrist is on the inner edge of the reach ring, on Theta = 0's side
   (base −x). Pushing straight at the Theta axis (+x from home) does nothing; move outward
   or sideways first.
+
+## Camera-frame limits (2026-12-02)
+
+**Why.** With per-joint caps, a line across the reach slowed down toward the middle: x/y
+speed v at radius r needs Theta (and Yaw, for heading lock) at v/r, and Theta's 0.5 rad/s cap
+bound anywhere inside 20 cm at 0.1 m/s. Now the speed and acceleration limits are on the
+camera, so the wrist moves at the same speed anywhere in the reach.
+
+**Decisions** (asked and answered):
+- Separate limits for lateral (x/y), Z, pan and tilt (and focus). Lateral is **one limit on
+  the velocity vector**: speeding up, slowing down and turning all count against it.
+- Left stick stays **base-fixed** (stick up = base +x). The point that moves at the set
+  speed is the **wrist (Yaw axis)**, as before; panning turns about the Yaw axis.
+- Near the Theta axis, where Theta/Yaw physically can't keep up: **slow down along the
+  line and stay straight**, only where the hardware forces it.
+- `jog_velocity` removed. Joints are held back only by their real `max_velocity` /
+  `max_accel`. `arm_config` refuses a leftover `jog_velocity` with a message.
+
+**Config** (`arm.yaml`, top level; `ArmConfig.jog`, `None` if absent: jogging unavailable):
+```yaml
+jog:
+  lateral: {speed: 0.1, accel: 0.3}    # m/s, m/s^2
+  z:       {speed: 0.1, accel: 0.3}
+  pan:     {speed: 1.0, accel: 4.0}    # rad/s, rad/s^2
+  tilt:    {speed: 0.5, accel: 4.0}
+  focus:   {speed: 0.87, accel: 10.0}
+```
+
+**How (`arm_bridge/jog.py`, each 20 ms step):**
+1. *Camera ramp.* x/y moves toward the stick by at most `lateral.accel * dt` as a vector;
+   Z, pan, tilt, focus by their own accels. Z/tilt/focus are also kept within their one
+   joint's `max_velocity` / `max_accel` (they drive a single joint each).
+2. *Lateral limit.* First the change in x/y velocity is shortened by one fraction until
+   Theta and R can follow it within max_accel (so a turn just takes a little longer). Then
+   the speed is cut, keeping the direction, to the smaller of:
+   - this step: Theta and R may change by at most `max_accel * dt` from last step's planned
+     velocities;
+   - the **lookahead**: along the line the wrist is heading, a backward pass of time-optimal
+     path parameterization (in w = speed², constraints |q' ṡ + q'' w| ≤ max_accel and
+     |q'| s ≤ max_velocity for the wrist angle (Theta and Yaw, tighter of the two) and
+     radius (R), and |ṡ| ≤ lateral accel). The horizon is twice the lateral stopping
+     distance plus 5 mm, ending in a stop, or ends where the line leaves the reach ring (the
+     ring brake takes over there). Away from the axis it returns the full speed.
+   Lateral planning uses 95% of max_accel (`PLAN_ACCEL`): velocities are planned at each
+   step's start, but the board moves straight between targets, and near the axis that
+   segment velocity changes up to ~4% faster.
+3. *Joints.* As before (polar, heading lock). Pan gets what is left of Yaw's speed and
+   accel after the heading lock.
+4. *Limit braking.* Unchanged (reach ring slide, position limits).
+5. *Guard.* The old shared-fraction accel limit and a velocity scale, against the hardware
+   limits; normally idle.
+6. *Accumulate* in x/y/heading as before. The next ramp starts from the camera velocity
+   actually moved; joint accel limits ramp from last step's **planned** joint velocities
+   (`qd_plan`): near the axis the segment velocity runs about half a step's acceleration
+   ahead of the planned one, and ramping from it would add that every step.
+
+**Result** (sim, `arm.yaml` values; a line driven +x across the reach at offset d from the
+Theta axis): constant 0.1 m/s for d ≥ 0.1 m; slows only near the middle for closer passes
+(minimum 0.086 m/s at d = 6 cm, 0.054 at 3 cm, 0.048 at 2.6 cm, just outside the 2.51 cm
+inner ring); the line stays straight to < 0.001 mm; Theta/R/Yaw stay within max_accel.
+About 0.3 ms of CPU per step.
+
+**Known trade-offs:**
+- R's `max_accel` (0.3) equals the lateral accel, so with the 5% margin, starting or
+  stopping a purely radial move ramps ~5% gentler than `lateral.accel`. Raise R's
+  `max_accel` slightly (if the hardware allows) to get the full lateral accel radially.
+- Turning the stick sharply toward a line that passes close to the axis can need a harder
+  slow-down than `lateral.accel` (the hardware forces it); away from the axis it can't.
+- At the reach ring the radial part is still dropped by the ring brake (sliding along the
+  edge), which is a sharper change than `lateral.accel`, as before.
+- Tests: `arm_bridge/test/test_jog.py` (constant speed across the reach, slowing only near
+  the axis and staying straight, one vector accel limit, pan giving way to the heading lock,
+  hardware limits) and `arm_config/test/test_arm_config.py` (the `jog:` section).
+

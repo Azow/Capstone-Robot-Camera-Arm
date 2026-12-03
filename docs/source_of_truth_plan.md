@@ -198,7 +198,9 @@ which was slightly off), PITCH 3819.72, FOCUS 916.73 (to ±0.01). This is a unit
 ### Phase 1: create `arm_config` — DONE 2026-11-22
 
 As built, differences from the text below:
-- `jog_velocity` is in the yaml too (added by the controller-jog work).
+- `jog_velocity` was in the yaml too (added by the controller-jog work). Replaced on
+  2026-12-02 by the top-level `jog:` section (camera-frame limits; see
+  controller_jog_plan.md, "Camera-frame limits").
 - `load(path=None, board_joints=None)`: arm_config doesn't import arm_bridge (that would be
   circular), so the order check runs only when the caller passes `protocol.JOINTS`.
 - `JointConfig.min/max` are the *effective* limits: a continuous joint gets

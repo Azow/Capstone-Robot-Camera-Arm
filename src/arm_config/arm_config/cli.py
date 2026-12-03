@@ -29,10 +29,16 @@ def show():
               f'{j.microsteps} microsteps, {j.transmission}')
         print(f'  limits {limits} {j.unit}  = steps {lo}..{hi}   home {j.home:g}')
         print(f'  max_velocity {j.max_velocity:g} {j.unit}/s  max_accel {j.max_accel:g}  '
-              f'jog {j.jog_velocity:g}  max_rate {j.max_rate()} steps/s')
+              f'max_rate {j.max_rate()} steps/s')
         for d in j.drivers:
             print(f'  driver {d.name}: slot {d.slot} {d.type} {d.run_current_ma} mA'
                   f'{"  inverted" if d.invert_dir else ""}')
+    units = {'lateral': 'm', 'z': 'm', 'pan': 'rad', 'tilt': 'rad', 'focus': 'rad'}
+    print('\njog (camera limits): ' + ('none (live jogging unavailable)' if cfg.jog is None
+                                       else ''))
+    for name, unit in units.items() if cfg.jog else ():
+        a = getattr(cfg.jog, name)
+        print(f'  {name:8s} {a.speed:g} {unit}/s  {a.accel:g} {unit}/s^2')
 
 
 def lines(cfg):

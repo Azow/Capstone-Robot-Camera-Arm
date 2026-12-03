@@ -129,3 +129,36 @@ def test_joints_must_be_a_mapping(raw):
     raw['joints'] = list(raw['joints'].values())
     with pytest.raises(ConfigError, match='mapping'):
         _parse(raw)
+
+
+def test_jog_section_is_the_camera_limits(raw):
+    jog = _parse(raw).jog
+    assert (jog.lateral.speed, jog.lateral.accel) == (0.1, 0.3)
+    assert (jog.z.speed, jog.pan.speed, jog.tilt.speed) == (0.1, 1.0, 0.5)
+    del raw['jog']
+    assert _parse(raw).jog is None          # live jogging then unavailable
+
+
+@pytest.mark.parametrize('jog, message', [
+    ('fast', 'must be a mapping'),
+    ({'sideways': {'speed': 1, 'accel': 1}}, 'unknown sideways'),
+    ({'lateral': {'speed': 0.1}}, 'lateral needs speed and accel'),
+])
+def test_jog_section_errors(raw, jog, message):
+    if isinstance(jog, dict) and 'sideways' not in jog:
+        jog = {**raw['jog'], **jog}
+    raw['jog'] = jog
+    with pytest.raises(ConfigError, match=message):
+        _parse(raw)
+
+
+def test_jog_section_needs_positive_values(raw):
+    raw['jog']['pan'] = {'speed': 1.0, 'accel': 0}
+    with pytest.raises(ConfigError, match='pan speed and accel must be above 0'):
+        _parse(raw)
+
+
+def test_old_jog_velocity_is_refused(raw):
+    raw['joints']['THETA']['jog_velocity'] = 0.5
+    with pytest.raises(ConfigError, match='THETA: jog_velocity is gone'):
+        _parse(raw)

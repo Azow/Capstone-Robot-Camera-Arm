@@ -21,12 +21,9 @@
 #                 this is the rest position the arm is placed in by hand before "Set home
 #                 here" (D-27). Once homing exists it becomes each gate's position.
 #   max_velocity  rad/s or m/s; paths faster than this are refused. Also the URDF velocity.
-#   max_accel     rad/s^2 or m/s^2; times the move to a path's start, and limits live
-#                 jogging's acceleration
-#   jog_velocity  rad/s or m/s; live jogging's speed cap (docs/controller_jog_plan.md,
-#                 section 7). Full stick: x/y at R's cap, Z at Z's, pan at Yaw's, tilt at
-#                 Pitch's, focus at Focus's; any joint that would pass its cap slows the
-#                 whole motion. Yaw's must cover Theta's (heading lock) plus panning.
+#   max_accel     rad/s^2 or m/s^2; times the move to a path's start. Live jogging never
+#                 asks a joint for more than max_velocity / max_accel (they are the
+#                 hardware's limits; the jog: section below sets how jogging feels).
 #   microsteps    every driver on the joint uses it (D-12)
 #   transmission  {reduction: k} | {motor_teeth: a, joint_teeth: b} (rad) |
 #                 {belt_pitch_mm: p, pulley_teeth: n} (m)
@@ -38,6 +35,25 @@
 
 full_steps_per_rev: 200
 lens: lens.yaml                  # same directory
+
+# Live jogging's limits, on the CAMERA rather than the joints (docs/controller_jog_plan.md,
+# "Camera-frame limits"). speed = full stick, accel = how fast that speed is reached or left.
+#   lateral  m/s, m/s^2   the wrist (Yaw axis) in the base x/y plane. One limit on the
+#                         velocity vector: speeding up, slowing down and turning all count.
+#                         Constant over the whole reach; it slows only where a joint's
+#                         max_velocity / max_accel would otherwise be passed (passing close
+#                         to the Theta axis), and the path stays straight while it does.
+#   z        m/s, m/s^2   camera height
+#   pan      rad/s, ...   camera heading (Yaw also turns to hold the heading while x/y move)
+#   tilt     rad/s, ...   Pitch
+#   focus    rad/s, ...   the lens focus ring
+# Without this section live jogging is unavailable.
+jog:
+  lateral: {speed: 0.1, accel: 0.3}
+  z:       {speed: 0.1, accel: 0.3}
+  pan:     {speed: 1.0, accel: 4.0}
+  tilt:    {speed: 0.5, accel: 4.0}
+  focus:   {speed: 0.87, accel: 10.0}
 
 joints:
   THETA:
@@ -55,7 +71,6 @@ joints:
     home: 0.0
     max_velocity: 7.9
     max_accel: 2.0
-    jog_velocity: 0.5
     microsteps: 8
     transmission: {motor_teeth: 20, joint_teeth: 360}
     drivers:
@@ -75,7 +90,6 @@ joints:
     home: 0.0
     max_velocity: 0.45
     max_accel: 0.3
-    jog_velocity: 0.1
     microsteps: 16
     transmission: {belt_pitch_mm: 2.0, pulley_teeth: 20}   # GUESS
     drivers:                     # Z1 first: Z's endstop is on Z1's slot
@@ -92,7 +106,6 @@ joints:
     home: 0.0
     max_velocity: 0.45
     max_accel: 0.3
-    jog_velocity: 0.1
     microsteps: 16
     transmission: {belt_pitch_mm: 2.0, pulley_teeth: 20}   # GUESS
     drivers:
@@ -109,7 +122,6 @@ joints:
     home: 0.0
     max_velocity: 5.0
     max_accel: 4.0
-    jog_velocity: 1.0
     microsteps: 16
     transmission: {motor_teeth: 20, joint_teeth: 277}
     drivers:
@@ -127,7 +139,6 @@ joints:
     home: 0.0
     max_velocity: 9.0
     max_accel: 4.0
-    jog_velocity: 0.5
     microsteps: 16
     transmission: {motor_teeth: 16, joint_teeth: 120}
     drivers:
@@ -150,7 +161,6 @@ joints:
     home: 0.0
     max_velocity: 3.0
     max_accel: 10.0
-    jog_velocity: 0.87
     microsteps: 16
     transmission: {motor_teeth: 60, joint_teeth: 108}      # lens gear ESTIMATED
     drivers:
