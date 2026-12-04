@@ -6,14 +6,18 @@ comes back on /camera_path/ik_status and the IK column shows where the path
 becomes unreachable and why, and the play controls at the bottom (Play/Pause,
 speed, and a slider to scrub along the path) move the arm.
 
-If arm_bridge is running (preview.launch.py arm:=fake or arm:=serial), an Arm
-row appears under the playback bar: motors on/off, Home, Run on arm, Stop, and
-the board's status. Play and the slider stay preview-only; only Run on arm
-moves the real arm, at the speed chosen in the dropdown when it is pressed.
-Its Manual jogging button opens a separate window (jog_panel.py) for moving
-one joint at a time, for testing and planning. Jog on/off switches live
-jogging from the controller (arm_teleop, docs/controller_jog_plan.md); Run on
-arm is refused while it's on.
+Layout (docs/ui_tidy_plan.md): an Arm bar on top, then two tabs.
+
+- Arm bar, when an arm was chosen in the start-up window (or arm_bridge is
+  heard from): the board's status, Motors on/off, Home, Stop (Esc), Clear fault
+  when there is one, and an Arm menu with Set home here (bench) and Joint
+  jogging (jog_panel.py: one joint at a time, for testing and planning).
+- Planner tab: the path toolbar, the table, and the playback bar. Play and the
+  slider are preview-only; Run on arm (at the playback bar's end) moves the arm,
+  at the speed chosen in the dropdown when it is pressed.
+- Controller tab (controller_tab.py): live jogging with the Xbox controller or
+  the keyboard pad. Jogging follows the tab: the panel switches it on while the
+  Controller tab is open and off when you leave it.
 
 Table layout: even table rows are waypoint rows (one PathRow each), odd table
 rows sit between two waypoints and hold the segment-type dropdowns. The Speed
@@ -36,9 +40,9 @@ from python_qt_binding.QtCore import QEvent, QRect, Qt, QTimer
 from python_qt_binding.QtGui import QColor, QFont, QKeySequence, QPalette
 from python_qt_binding.QtWidgets import (
     QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPushButton, QSlider, QStyle,
-    QStyledItemDelegate, QStyleOptionButton, QTableWidget, QTableWidgetItem, QToolBar,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
+    QStyle, QStyledItemDelegate, QStyleOptionButton, QTabWidget, QTableWidget,
+    QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
@@ -46,6 +50,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import UInt32
 from std_srvs.srv import SetBool, Trigger
 
+from camera_path_editor.controller_tab import ControllerTab
 from camera_path_editor.jog_panel import JogWindow
 from camera_path_editor.sampling import (
     DEFAULT_SPEED, normalize_speeds, segment_timings, SUPPORTED_SEGMENT_TYPES,
@@ -69,8 +74,11 @@ ARM_STATUS_TOPIC = topics.ARM_STATUS
 ARM_SERVICES = topics.ARM_TRIGGERS   # all Trigger
 ARM_ENABLE_SERVICE = topics.ARM_ENABLE
 ARM_JOG_ENABLE_SERVICE = topics.ARM_JOG_ENABLE
-ARM_STALE_AFTER = 1.0       # s without an ArmStatus before the Arm row is greyed out
+ARM_STALE_AFTER = 1.0       # s without an ArmStatus before the Arm bar is greyed out
+SPIN_MAX_CALLBACKS = 5      # per 20 ms Qt tick (an idle spin_once costs ~0.1 ms)
+JOG_RETRY_AFTER = 1.0       # s between attempts to make Jog on/off match the open tab
 STOP_COLOR = QColor(200, 30, 30)
+OK_DOT, TODO_DOT, BAD_DOT = '#228b22', '#c87800', '#c83232'    # Arm bar status dot
 
 WINDOW_TITLE = 'Camera Path Editor'
 FILE_FILTER = 'Path tables (*.json);;All files (*)'
@@ -159,9 +167,13 @@ class StepDelegate(QStyledItemDelegate):
 
 class PathPanel(QMainWindow):
 
-    def __init__(self, node):
+    def __init__(self, node, arm='', tab='planner'):
+        """arm: what the start-up window chose ('none', 'fake', 'serial'), or '' when not
+        launched that way (the Arm bar then appears once arm_bridge is heard from).
+        tab: 'planner' or 'controller', the tab to open first."""
         super().__init__()
         self._node = node
+        self._arm_choice = arm
         self._pub = node.create_publisher(PathTable, TABLE_TOPIC, LATCHED_QOS)
         self._params_client = node.create_client(SetParameters, PATH_NODE_PARAMS)
         node.create_subscription(PathIkStatus, IK_STATUS_TOPIC, self._on_ik_status, LATCHED_QOS)
@@ -179,6 +191,7 @@ class PathPanel(QMainWindow):
         self._arm_status = None
         self._arm_heard = 0.0     # monotonic time of the last ArmStatus
         self._jog_window = None   # created the first time it's opened
+        self._jog_request = None  # (wanted on/off, monotonic time) of the last jog_enable sent
 
         # The model. The table widget is rebuilt from these after every
         # structural change (add, insert, delete, move).
@@ -210,7 +223,7 @@ class PathPanel(QMainWindow):
             self._table.setItemDelegateForColumn(col, self._step_delegate)
 
         self._style_headers()
-        self._build_toolbar()
+        toolbar = self._build_toolbar()
 
         # Status bar: messages on the left, the IK summary on the right.
         self._status = QLabel('')
@@ -252,38 +265,51 @@ class PathPanel(QMainWindow):
         playback_row.addWidget(self._play_button)
         playback_row.addWidget(self._speed_box)
         playback_row.addSpacing(8)
-        # A path setting, not a playback one: it changes the motion, is saved in the
-        # file, and works without camera_path_ik, so it stays enabled.
-        self._s_curve_box = QCheckBox('S-curve')
-        self._s_curve_box.setToolTip(
-            'Smooth speed changes so acceleration never jumps at a row.\n'
-            'Same timing either way; peak acceleration mid-segment is 1.5x higher.')
-        self._s_curve_box.toggled.connect(self._on_s_curve_toggled)
-        playback_row.addWidget(self._s_curve_box)
-        playback_row.addSpacing(8)
         playback_row.addWidget(self._slider, 1)
         playback_row.addSpacing(8)
         playback_row.addWidget(self._position)
+        arm_bar = self._build_arm_bar()     # also makes the Run on arm button
+        playback_row.addSpacing(8)
+        playback_row.addWidget(self._run_button)
+
+        planner = QWidget()
+        planner_layout = QVBoxLayout(planner)
+        planner_layout.setContentsMargins(0, 0, 0, 0)
+        planner_layout.addWidget(toolbar)
+        planner_layout.addWidget(self._table)
+        planner_layout.addWidget(playback)
+
+        self._controller = ControllerTab(node, with_arm=arm != 'none')
+        self._tabs = QTabWidget()
+        self._tabs.addTab(planner, 'Planner')
+        self._tabs.addTab(self._controller, 'Controller')
+        self._tabs.setTabToolTip(0, 'Make paths: the table, playback, and Run on arm')
+        self._tabs.setTabToolTip(1, 'Drive the arm live with the controller\n'
+                                    '(jogging is on while this tab is open)')
+        self._tabs.setCurrentIndex(1 if tab == 'controller' else 0)
+        self._shown_tab = self._tabs.currentIndex()
+        self._tabs.currentChanged.connect(self._on_tab_changed)
 
         layout = QVBoxLayout()
         layout.setContentsMargins(6, 6, 6, 0)
-        layout.addWidget(self._table)
-        layout.addWidget(playback)
-        layout.addWidget(self._build_arm_row())
+        layout.addWidget(arm_bar)
+        layout.addWidget(self._tabs)
         central = QWidget()
         central.setLayout(layout)
         self.setCentralWidget(central)
 
         self._rebuild_table()
         self._publish()
+        self._controller.set_active(self._controller_open())
+        self._show_arm()
 
     # ----- window furniture --------------------------------------------------
 
     def _build_toolbar(self):
-        bar = QToolBar('Main')
+        """The Planner tab's toolbar."""
+        bar = QToolBar('Path')
         bar.setMovable(False)
         bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.addToolBar(bar)
         style = self.style()
 
         def action(text, slot, icon=None, shortcut=None, tip=None):
@@ -308,22 +334,37 @@ class PathPanel(QMainWindow):
                tip='Delete the selected row')
         action('Up', self.move_up, QStyle.SP_ArrowUp, tip='Move the selected row up')
         action('Down', self.move_down, QStyle.SP_ArrowDown, tip='Move the selected row down')
+        bar.addSeparator()
+        # A path setting: it changes the motion and is saved in the file.
+        self._s_curve_box = QCheckBox('S-curve')
+        self._s_curve_box.setToolTip(
+            'Smooth speed changes so acceleration never jumps at a row.\n'
+            'Same timing either way; peak acceleration mid-segment is 1.5x higher.')
+        self._s_curve_box.toggled.connect(self._on_s_curve_toggled)
+        bar.addWidget(self._s_curve_box)
 
         spacer = QWidget()
         spacer.setSizePolicy(spacer.sizePolicy().Expanding, spacer.sizePolicy().Preferred)
         bar.addWidget(spacer)
         # Display settings only: they aren't saved in the file or sent with the table.
-        bar.addWidget(QLabel('Show: '))
+        show_menu = QMenu(self)
         for text, slot, tip in (
             ('Aim arrows', self._on_arrows_toggled, 'Green arrows from camera to focus'),
             ('Keyframes', self._on_keyframes_toggled, 'Row spheres, numbers and path lines'),
         ):
-            act = action(text, slot, tip=tip)
+            act = show_menu.addAction(text)
+            act.setToolTip(tip)
             act.setCheckable(True)
             act.setChecked(True)
-            # triggered passes the new checked state, same as a checkbox's toggled.
-            act.triggered.disconnect()
             act.toggled.connect(slot)
+        show_menu.setToolTipsVisible(True)
+        show_button = QToolButton()
+        show_button.setText('Show')
+        show_button.setToolTip('What RViz draws (not saved with the path)')
+        show_button.setMenu(show_menu)
+        show_button.setPopupMode(QToolButton.InstantPopup)
+        bar.addWidget(show_button)
+        return bar
 
     def _style_headers(self):
         for col in range(len(HEADERS)):
@@ -772,7 +813,10 @@ class PathPanel(QMainWindow):
 
     # ----- the real arm (arm_bridge) -----------------------------------------
 
-    def _build_arm_row(self):
+    def _build_arm_bar(self):
+        style = self.style()
+        self._arm_dot = QLabel('●')
+        self._arm_label = QLabel('')
         self._motors_button = QPushButton('Motors on')
         self._motors_button.setToolTip('Turn the motor drivers on or off.\n'
                                        'Turning them off loses the home position (Z can fall).')
@@ -781,58 +825,72 @@ class PathPanel(QMainWindow):
         self._home_button.setToolTip('Find every joint\'s home switch (Pitch, Yaw, Theta, Z, R).\n'
                                      'Put the arm in its rest position first.')
         self._home_button.clicked.connect(lambda: self._arm_call('home'))
-        self._assume_button = QPushButton('Set home here')
-        self._assume_button.setToolTip('Bench testing only: tell the board the arm is at its home\n'
-                                       'position now, without moving. Use until homing works.')
-        self._assume_button.clicked.connect(lambda: self._arm_call('assume_homed'))
-        self._run_button = QPushButton(self.style().standardIcon(QStyle.SP_MediaPlay), 'Run on arm')
-        self._run_button.setToolTip('Move the arm to the path\'s start, then run the path\n'
-                                    'at the speed chosen above.')
-        self._run_button.clicked.connect(lambda: self._arm_call('run'))
-        self._stop_button = QPushButton(self.style().standardIcon(QStyle.SP_MediaStop), 'Stop')
+        self._clear_button = QPushButton('Clear fault')
+        self._clear_button.clicked.connect(lambda: self._arm_call('clear'))
+        self._stop_button = QPushButton(style.standardIcon(QStyle.SP_MediaStop), 'STOP')
         self._stop_button.setToolTip('Stop the arm now (Esc)')
         self._stop_button.setShortcut(QKeySequence(Qt.Key_Escape))
+        self._stop_button.setMinimumWidth(90)
+        font = self._stop_button.font()
+        font.setBold(True)
+        self._stop_button.setFont(font)
         palette = self._stop_button.palette()
         palette.setColor(QPalette.ButtonText, STOP_COLOR)
         self._stop_button.setPalette(palette)
         self._stop_button.clicked.connect(lambda: self._arm_call('stop'))
-        self._clear_button = QPushButton('Clear fault')
-        self._clear_button.clicked.connect(lambda: self._arm_call('clear'))
-        self._live_jog_button = QPushButton('Jog on')
-        self._live_jog_button.setToolTip('Live jogging from the controller (or keyboard pad).\n'
-                                         'Path runs and manual jogging are refused while it\'s on.\n'
-                                         'The controller starts locked: press B to unlock.')
-        self._live_jog_button.clicked.connect(self._on_live_jog_clicked)
-        self._jog_button = QPushButton('Manual jogging')
-        self._jog_button.setToolTip('Open a window for moving one joint at a time\n'
-                                    '(testing directions, steps per unit, limits)')
-        self._jog_button.clicked.connect(self._open_jog_window)
-        self._arm_label = QLabel('')
-        self._arm_buttons = (self._motors_button, self._home_button, self._assume_button,
-                             self._run_button, self._live_jog_button, self._stop_button,
-                             self._clear_button)
 
-        self._arm_row = QFrame()
-        self._arm_row.setFrameShape(QFrame.StyledPanel)
-        row = QHBoxLayout(self._arm_row)
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        self._assume_action = menu.addAction('Set home here',
+                                             lambda: self._arm_call('assume_homed'))
+        self._assume_action.setToolTip('Bench testing only: tell the board the arm is at its home\n'
+                                       'position now, without moving. Use until homing works.')
+        self._clear_action = menu.addAction('Clear fault', lambda: self._arm_call('clear'))
+        menu.addSeparator()
+        jog_action = menu.addAction('Joint jogging…', self._open_jog_window)
+        jog_action.setToolTip('Move one joint at a time\n'
+                              '(testing directions, steps per unit, limits)')
+        self._arm_menu_button = QToolButton()
+        self._arm_menu_button.setText('Arm')
+        self._arm_menu_button.setMenu(menu)
+        self._arm_menu_button.setPopupMode(QToolButton.InstantPopup)
+
+        # In the Planner tab's playback bar.
+        self._run_button = QPushButton(style.standardIcon(QStyle.SP_MediaPlay), 'Run on arm')
+        self._run_button.setToolTip('Move the arm to the path\'s start, then run the path\n'
+                                    'at the playback speed chosen here.')
+        self._run_button.clicked.connect(lambda: self._arm_call('run'))
+        self._run_button.setVisible(False)
+
+        self._arm_buttons = (self._motors_button, self._home_button, self._clear_button,
+                             self._stop_button, self._run_button)
+        self._arm_bar = QFrame()
+        self._arm_bar.setFrameShape(QFrame.StyledPanel)
+        row = QHBoxLayout(self._arm_bar)
         row.setContentsMargins(8, 4, 8, 4)
-        row.addWidget(QLabel('<b>Arm</b>'))
-        for button in self._arm_buttons:
-            row.addWidget(button)
-        row.addWidget(self._jog_button)
-        row.addSpacing(8)
+        row.addWidget(self._arm_dot)
+        row.addWidget(QLabel('<b>%s</b>' % {'fake': 'Simulated arm', 'serial': 'Real arm'}
+                             .get(self._arm_choice, 'Arm')))
         row.addWidget(self._arm_label, 1)
-        # Hidden until arm_bridge is heard from; the preview works without it.
-        self._arm_row.setVisible(False)
+        for widget in (self._motors_button, self._home_button, self._clear_button,
+                       self._arm_menu_button):
+            row.addWidget(widget)
+        row.addSpacing(12)
+        row.addWidget(self._stop_button)
+        # Shown at once when an arm was chosen; otherwise once arm_bridge is heard from
+        # (the preview works without it).
+        self._arm_bar.setVisible(self._arm_choice in ('fake', 'serial'))
         self._arm_timer = QTimer(self)
         self._arm_timer.timeout.connect(self._check_arm_stale)
         self._arm_timer.start(500)
-        return self._arm_row
+        return self._arm_bar
 
     def _on_arm_status(self, msg):
         self._arm_status = msg
         self._arm_heard = time.monotonic()
-        self._arm_row.setVisible(True)
+        if self._arm_choice != 'none':
+            self._arm_bar.setVisible(True)
+            self._run_button.setVisible(True)
         self._show_arm()
 
     def _check_arm_stale(self):
@@ -850,49 +908,112 @@ class PathPanel(QMainWindow):
 
     def _show_arm(self):
         s = self._arm_status
+        self._controller.set_status(s)
         if self._jog_window is not None:
             self._jog_window.update_status(s)
+        if self._arm_choice in ('fake', 'serial'):
+            self._run_button.setVisible(True)
+        self._sync_jog()
         if s is None:
             for button in self._arm_buttons:
                 button.setEnabled(False)
-            self._arm_label.setText('arm_bridge is not running')
+            self._assume_action.setEnabled(False)
+            self._clear_action.setEnabled(False)
+            self._clear_button.setVisible(False)
+            self._arm_dot.setStyleSheet('color: gray')
+            self._arm_label.setText('waiting for arm_bridge…')
             return
         idle = s.connected and s.state == 'IDLE'
+        fault = s.connected and s.state == 'FAULT'
         self._motors_button.setText('Motors off' if s.enabled else 'Motors on')
-        self._motors_button.setEnabled(idle or (s.connected and s.state == 'FAULT'))
+        self._motors_button.setEnabled(idle or fault)
         self._home_button.setEnabled(idle and s.enabled)
-        self._assume_button.setEnabled(idle)
+        self._assume_action.setEnabled(idle)
         self._run_button.setEnabled(idle and s.enabled and s.homed and not s.running
                                     and not s.jog_enabled)
-        self._live_jog_button.setText('Jog off' if s.jog_enabled else 'Jog on')
-        self._live_jog_button.setEnabled(s.connected and (s.jog_enabled or not s.running))
+        if s.jog_enabled:
+            self._run_button.setToolTip('Not while jogging: Jog is on (the Controller tab).')
+        elif not (s.enabled and s.homed):
+            self._run_button.setToolTip('Needs Motors on and Home first (the Arm bar).')
+        else:
+            self._run_button.setToolTip('Move the arm to the path\'s start, then run the path\n'
+                                        'at the playback speed chosen here.')
         self._stop_button.setEnabled(s.connected)
-        self._clear_button.setVisible(s.state == 'FAULT')
-        self._clear_button.setEnabled(s.state == 'FAULT')
+        self._clear_button.setVisible(fault)
+        self._clear_button.setEnabled(fault)
+        self._clear_action.setEnabled(fault)
 
         if not s.connected:
-            state = 'Not connected'
+            color, state = BAD_DOT, 'not connected to the board'
         else:
-            flags = [s.state, 'homed' if s.homed else 'not homed',
+            flags = [s.state.lower(), 'homed' if s.homed else 'not homed',
                      'motors on' if s.enabled else 'motors off']
             if s.jogging:
-                flags.append('JOGGING')
+                flags.append('jogging')
             elif s.jog_enabled:
                 flags.append('jog on')
             if s.running:
-                flags.append(f'{s.progress:.1f} s / {s.duration:.1f} s')
-            state = ', '.join(flags)
-        self._arm_label.setText(f'{state}.  {s.message}' if s.message else state)
+                flags.append(f'run {s.progress:.1f} s / {s.duration:.1f} s')
+            state = ' · '.join(flags)
+            color = (BAD_DOT if fault else OK_DOT if s.enabled and s.homed else TODO_DOT)
+        self._arm_dot.setStyleSheet(f'color: {color}')
+        self._arm_label.setText(f'{state}   —   {s.message}' if s.message else state)
 
     def _on_motors_clicked(self):
         on = not (self._arm_status and self._arm_status.enabled)
         self._arm_service_call(self._arm_enable_client, SetBool.Request(data=on),
                                'motors on' if on else 'motors off')
 
-    def _on_live_jog_clicked(self):
-        on = not (self._arm_status and self._arm_status.jog_enabled)
-        self._arm_service_call(self._arm_jog_client, SetBool.Request(data=on),
-                               'jog on' if on else 'jog off')
+    # ----- tabs, and jogging following them -----------------------------------
+
+    def _controller_open(self):
+        return self._tabs.currentWidget() is self._controller
+
+    def _on_tab_changed(self, index):
+        s = self._arm_status
+        if (self._controller_open() and s is not None and s.running and not s.jog_enabled):
+            answer = QMessageBox.question(
+                self, 'Arm is moving',
+                'The arm is running a move. Stop it and switch to the Controller?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self._tabs.blockSignals(True)
+                self._tabs.setCurrentIndex(self._shown_tab)
+                self._tabs.blockSignals(False)
+                return
+            self._arm_call('stop')
+        self._shown_tab = index
+        self._controller.set_active(self._controller_open())
+        self._jog_request = None
+        self._sync_jog()
+
+    def _sync_jog(self):
+        """Make the bridge's Jog on/off match the open tab: on in the Controller tab, off
+        elsewhere. Called on every ArmStatus, so a refused or lost request is retried."""
+        s = self._arm_status
+        if s is None or not s.connected or self._arm_choice == 'none':
+            return
+        want = self._controller_open()
+        if s.jog_enabled == want:
+            self._jog_request = None
+            return
+        if want and s.running:
+            return                # the bridge refuses until the arm stops; try again then
+        now = time.monotonic()
+        last = self._jog_request
+        if last is not None and last[0] == want and now - last[1] < JOG_RETRY_AFTER:
+            return
+        self._jog_request = (want, now)
+        if self._arm_jog_client.service_is_ready():
+            future = self._arm_jog_client.call_async(SetBool.Request(data=want))
+            future.add_done_callback(
+                lambda f: self._on_jog_reply(f, 'jog on' if want else 'jog off'))
+
+    def _on_jog_reply(self, future, what):
+        response = future.result()
+        if response is None or not response.success:
+            reason = response.message if response is not None else 'no answer'
+            self._show_status(f'Arm: could not switch {what}: {reason}')
 
     def _arm_call(self, name):
         self._arm_service_call(self._arm_clients[name], Trigger.Request(), name.replace('_', ' '))
@@ -940,15 +1061,27 @@ def main(args=None):
     rclpy.init(args=args)
     node = rclpy.create_node('camera_path_panel')
 
+    arm = node.declare_parameter('arm', '').value
+    tab = node.declare_parameter('tab', 'planner').value
+
     app = QApplication(sys.argv)
-    panel = PathPanel(node)
+    panel = PathPanel(node, arm=arm, tab=tab)
     panel.show()
 
-    # Let Ctrl+C / launch shutdown close the window, and keep rclpy serviced.
+    # Let Ctrl+C / launch shutdown close the window, and keep rclpy serviced. Handle
+    # everything waiting each tick: /joy and /arm/jog arrive at 50 Hz.
     signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+
+    def spin():
+        for _ in range(SPIN_MAX_CALLBACKS):
+            if not rclpy.ok():
+                return
+            rclpy.spin_once(node, timeout_sec=0)
+
     timer = QTimer()
-    timer.timeout.connect(lambda: rclpy.spin_once(node, timeout_sec=0))
-    timer.start(50)
+    timer.timeout.connect(spin)
+    timer.start(20)
 
     exit_code = app.exec_()
     node.destroy_node()

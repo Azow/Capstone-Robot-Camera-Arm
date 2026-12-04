@@ -41,8 +41,10 @@ def arm_trigger(name):
 ARM_STOP = arm_trigger('stop')
 
 # ----- controller (arm_teleop) --------------------------------------------------------------
-JOY = '/joy'                                  # sensor_msgs/Joy, from joy_node or keyboard_pad
+JOY = '/joy'                                  # sensor_msgs/Joy, the Xbox pad (joy_node / xinput_pad)
+JOY_KEYBOARD = '/joy/keyboard'                # sensor_msgs/Joy, the keyboard pad
 TELEOP_LOCKED = '/arm_teleop/locked'          # Bool, latched: jogging locked out
+TELEOP_INPUT = '/arm_teleop/input'            # String, latched: 'controller' or 'keyboard'
 
 # ----- node parameter services (they follow the node names) -------------------------------
 PATH_NODE_PARAMS = '/camera_path_node/set_parameters'

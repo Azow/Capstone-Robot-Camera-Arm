@@ -47,13 +47,16 @@ def teleop():
 
 
 def test_xbox_yaml_reads_xinput_like_joy_node(teleop):
-    """Through arm_teleop: B unlocks at rest, then left stick up = +x, RT = Z up,
+    """Through arm_teleop: B unlocks at rest, then left stick up = +y, right = +x, RT = Z up,
     LB = focus far."""
     t = 0.0
     for b in (B, 0):                                      # press and release B at rest
         teleop.on_joy(*to_joy(b, 0, 0, 0, 0, 0, 0), t)
         t += 0.02
     out = teleop.on_joy(*to_joy(LB, 0, 255, 0, 32767, 0, 0), t)
-    assert out[0] == pytest.approx(1.0)          # vx: left stick up
+    assert out[1] == pytest.approx(1.0)          # vy: left stick up
+    assert out[0] == 0.0
     assert out[2] == pytest.approx(1.0)          # vz: RT
     assert out[5] == -1.0                        # focus toward infinity (LB)
+    out = teleop.on_joy(*to_joy(0, 0, 0, 32767, 0, 0, 0), t + 0.02)
+    assert out[0] == pytest.approx(1.0)          # vx: left stick right

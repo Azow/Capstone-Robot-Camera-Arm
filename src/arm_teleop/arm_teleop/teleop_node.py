@@ -4,6 +4,11 @@ The mapping (axis/button numbers, signs, deadzone) is a YAML file (config/xbox.y
 logic is in mapping.py. Publishes /arm/jog at `rate` Hz, all zeros while locked, and the
 lock state on /arm_teleop/locked (latched) for the keyboard pad and anything else that
 wants to show it. Locks whenever arm_bridge reports Jog being switched on.
+
+Two inputs: the Xbox pad on /joy and the keyboard pad on /joy/keyboard. Only the one named on
+/arm_teleop/input (latched String, 'controller' or 'keyboard'; the editor's Controller tab sets
+it) is used; the `input` parameter is the choice until that topic says otherwise. Switching
+inputs locks, so the new one starts locked.
 """
 
 import os
@@ -17,11 +22,13 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Joy
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from arm_teleop.mapping import Mapping, Teleop
 
 LOCKED_TOPIC = topics.TELEOP_LOCKED
+INPUT_TOPIC = topics.TELEOP_INPUT
+INPUTS = {'controller': topics.JOY, 'keyboard': topics.JOY_KEYBOARD}
 LATCHED_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
 
@@ -36,19 +43,40 @@ class TeleopNode(Node):
         super().__init__('arm_teleop')
         self.declare_parameter('mapping', default_mapping())
         self.declare_parameter('rate', 50.0)
+        self.declare_parameter('input', 'controller')
         path = self.get_parameter('mapping').value
-        self._teleop = Teleop(Mapping.load(path))
+        self._mapping = Mapping.load(path)
+        self._teleop = Teleop(self._mapping)
+        self._input = self._valid_input(self.get_parameter('input').value)
         self._jog_pub = self.create_publisher(JogCommand, topics.ARM_JOG, 10)
         self._locked_pub = self.create_publisher(Bool, LOCKED_TOPIC, LATCHED_QOS)
-        self.create_subscription(Joy, topics.JOY, self._on_joy, 10)
+        for name, topic in INPUTS.items():
+            self.create_subscription(Joy, topic, lambda msg, name=name: self._on_joy(name, msg),
+                                     10)
+        self.create_subscription(String, INPUT_TOPIC, self._on_input, LATCHED_QOS)
         self.create_subscription(ArmStatus, topics.ARM_STATUS, self._on_status, 1)
         self._jog_enabled = False
         self._shown_locked = None
         self.create_timer(1.0 / self.get_parameter('rate').value, self._tick)
-        self.get_logger().info(f'Controller mapping from {path}. Locked: press B to unlock.')
+        self.get_logger().info(f'Controller mapping from {path}. Input: {self._input}. '
+                               'Locked: press B to unlock.')
 
-    def _on_joy(self, msg):
-        self._teleop.on_joy(list(msg.axes), list(msg.buttons), time.monotonic())
+    def _valid_input(self, name):
+        if name in INPUTS:
+            return name
+        self.get_logger().warning(f'Unknown input {name!r}; using the controller')
+        return 'controller'
+
+    def _on_input(self, msg):
+        name = self._valid_input(msg.data)
+        if name != self._input:
+            self._input = name
+            self._teleop = Teleop(self._mapping)     # fresh state: locked, triggers unseen
+            self.get_logger().info(f'Input: {name} ({INPUTS[name]}). Locked: press B to unlock.')
+
+    def _on_joy(self, name, msg):
+        if name == self._input:
+            self._teleop.on_joy(list(msg.axes), list(msg.buttons), time.monotonic())
 
     def _on_status(self, msg):
         if msg.jog_enabled and not self._jog_enabled:

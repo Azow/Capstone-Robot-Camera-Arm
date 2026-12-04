@@ -50,10 +50,10 @@ def test_starts_locked_and_outputs_zeros(teleop):
 
 def test_mapping_when_unlocked(teleop):
     unlock(teleop)
-    # left up, left stick pushed left, RT fully, right stick left and down, RB
+    # left stick up (+y) and half left (-x), RT fully, right stick left and down, RB
     out = teleop.on_joy(axes(a1=1.0, a0=0.5, a5=-1.0, a2=1.0, a3=-0.5), buttons(RB), 0.1)
     half = scaled(0.5, DZ.deadzone)
-    assert out == pytest.approx((1.0, half, 1.0, 1.0, -half, 1.0))
+    assert out == pytest.approx((-half, 1.0, 1.0, 1.0, -half, 1.0))
     out = teleop.on_joy(axes(a4=0.0), buttons(LB), 0.12)       # LT half, LB
     assert out == pytest.approx((0, 0, -scaled(0.5, DZ.trigger_deadzone), 0, 0, -1.0))
 
@@ -74,14 +74,14 @@ def test_deadzone(teleop):
 
 def test_deadzone_has_no_jump(teleop):
     unlock(teleop)
-    just_out = teleop.on_joy(axes(a1=DZ.deadzone + 0.01), NO_BUTTONS, 0.1)[0]
+    just_out = teleop.on_joy(axes(a1=DZ.deadzone + 0.01), NO_BUTTONS, 0.1)[1]
     assert 0 < just_out < 0.02
-    assert teleop.on_joy(axes(a1=-1.0), NO_BUTTONS, 0.12)[0] == pytest.approx(-1.0)
+    assert teleop.on_joy(axes(a1=-1.0), NO_BUTTONS, 0.12)[1] == pytest.approx(-1.0)
 
 
 def test_b_locks_at_once_and_unlocks_only_at_rest(teleop):
     unlock(teleop)
-    assert teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.1)[0] == 1.0
+    assert teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.1)[1] == 1.0
     assert teleop.on_joy(axes(a1=1.0), buttons(B), 0.12) == ZERO     # lock
     assert teleop.locked
     teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.14)
@@ -90,7 +90,7 @@ def test_b_locks_at_once_and_unlocks_only_at_rest(teleop):
     assert teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.18) == ZERO
     teleop.on_joy(REST_AXES, NO_BUTTONS, 0.2)                        # stick released
     assert not teleop.locked
-    assert teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.22)[0] == 1.0
+    assert teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.22)[1] == 1.0
 
 
 def test_holding_b_does_not_toggle_repeatedly(teleop):
@@ -104,7 +104,7 @@ def test_locks_when_the_controller_goes_quiet(teleop):
     unlock(teleop)
     assert teleop.output(0.1) == ZERO and not teleop.locked     # all at rest, still unlocked
     teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.1)
-    assert teleop.output(0.2)[0] == 1.0
+    assert teleop.output(0.2)[1] == 1.0
     assert teleop.output(0.3) == ZERO and teleop.locked          # 0.2 s of nothing
     assert teleop.on_joy(axes(a1=1.0), NO_BUTTONS, 0.32) == ZERO  # back, but still locked
 
@@ -133,10 +133,12 @@ def test_keyboard_pad_layout_reads_back_through_the_mapping():
     """The keyboard pad builds /joy from the same mapping; arm_teleop must read it back."""
     pytest.importorskip('python_qt_binding')
     pytest.importorskip('rclpy')
-    from arm_teleop.keyboard_pad import KeyboardPad
+    from arm_teleop.keyboard_pad import PadWidget
     m = Mapping.load(XBOX)
-    controls = {'x': 1.0, 'y': -0.5, 'pan': 0.5, 'tilt': -1.0, 'z_up': 1.0, 'z_down': 0.0,
-                'focus_far': False, 'focus_near': True, 'lock': False}
+    # Left stick fully right (+x) and half down (-y), right stick half left, fully down.
+    controls = {'left_h': -1.0, 'left_v': -0.5, 'right_h': 0.5, 'right_v': -1.0,
+                'z_up': 1.0, 'z_down': 0.0, 'focus_far': False, 'focus_near': True,
+                'lock': False}
 
     class Clock:
         def now(self):
@@ -149,9 +151,10 @@ def test_keyboard_pad_layout_reads_back_through_the_mapping():
     class FakePad:
         _m = m
         _node = type('N', (), {'get_clock': lambda self: Clock()})()
-    msg = KeyboardPad._joy(FakePad(), controls)
+    msg = PadWidget._joy(FakePad(), controls)
     t = Teleop(m)
-    rest = KeyboardPad._joy(FakePad(), dict(controls, x=0, y=0, pan=0, tilt=0, z_up=0,
+    rest = PadWidget._joy(FakePad(), dict(controls, left_h=0, left_v=0, right_h=0, right_v=0,
+                                            z_up=0,
                                             focus_near=False))
     t.on_joy(list(rest.axes), list(rest.buttons), 0.0)
     t.on_joy(list(rest.axes), [1 if i == m.lock else 0 for i in range(len(rest.buttons))], 0.01)
