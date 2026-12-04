@@ -29,7 +29,8 @@ class Mapping:
     lock: int         # buttons
     focus_far: int
     focus_near: int
-    deadzone: float
+    deadzone: float           # sticks
+    trigger_deadzone: float
     timeout: float
 
     @classmethod
@@ -48,7 +49,24 @@ class Mapping:
         return cls(sticks=sticks, trigger_rest=float(t['rest']), trigger_full=float(t['full']),
                    z_down=int(t['z_down']), z_up=int(t['z_up']), lock=int(b['lock']),
                    focus_far=int(b['focus_far']), focus_near=int(b['focus_near']),
-                   deadzone=float(d.get('deadzone', 0.05)), timeout=float(d.get('timeout', 0.15)))
+                   deadzone=float(d.get('deadzone', 0.05)),
+                   trigger_deadzone=float(d.get('trigger_deadzone', 0.05)),
+                   timeout=float(d.get('timeout', 0.15)))
+
+
+def _rescale(v, dz):
+    """0 inside the deadzone, then rising from 0 at its edge to 1 at full travel (no jump)."""
+    a = abs(v)
+    if a < dz:
+        return 0.0
+    return min(1.0, (a - dz) / (1.0 - dz)) * (1.0 if v > 0 else -1.0)
+
+
+def unrescale(v, dz):
+    """The reading that _rescale turns into v (for a pad that should read back exactly)."""
+    if v == 0:
+        return 0.0
+    return (dz + abs(v) * (1.0 - dz)) * (1.0 if v > 0 else -1.0)
 
 
 def _get(values, index):
@@ -71,7 +89,7 @@ class Teleop:
         self.unlock_pending = False
 
     def _dead(self, v):
-        return 0.0 if abs(v) < self.m.deadzone else max(-1.0, min(1.0, v))
+        return _rescale(v, self.m.deadzone)
 
     def _trigger(self, axes, index):
         """How far a trigger is pressed, 0..1 (0 until it has been seen at rest)."""
@@ -79,10 +97,10 @@ class Teleop:
         raw = _get(axes, index)
         pressed = (m.trigger_rest - raw) / (m.trigger_rest - m.trigger_full)
         pressed = max(0.0, min(1.0, pressed))
-        if pressed < m.deadzone:
+        if pressed < m.trigger_deadzone:
             self._trigger_ready[index] = True
             return 0.0
-        return pressed if self._trigger_ready[index] else 0.0
+        return _rescale(pressed, m.trigger_deadzone) if self._trigger_ready[index] else 0.0
 
     def on_joy(self, axes, buttons, now):
         """A controller reading. Returns the request to publish."""

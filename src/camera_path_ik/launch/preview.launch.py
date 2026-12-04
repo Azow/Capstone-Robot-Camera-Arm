@@ -10,8 +10,9 @@ run the path on the Python fake board or on the real board (port:=..., default
 preview as a see-through ghost.
 
 jog:=keyboard (with arm:=fake or arm:=serial) adds live jogging from the keyboard
-pad window, which stands in for the Xbox controller; jog:=joy reads the real
-controller through joy_node. Either way arm_teleop maps it to /arm/jog. Turn
+pad window, which stands in for the Xbox controller; jog:=xinput reads the real
+controller on Windows through XInput (WSL: its kernel has no Xbox driver); jog:=joy reads
+it through joy_node (native Linux). Either way arm_teleop maps it to /arm/jog. Turn
 Jog on in the editor's Arm row (after Motors on and Set home here), then press
 B (Space on the keyboard pad) to unlock.
 """
@@ -98,7 +99,8 @@ def _arm_dependent_nodes(context, urdf_path, robot_description, sample_period, f
 
 
 def _jog_nodes(context):
-    """arm_teleop, fed by the keyboard pad or by joy_node (jog:=keyboard / jog:=joy)."""
+    """arm_teleop, fed by the keyboard pad, the XInput pad or joy_node
+    (jog:=keyboard / xinput / joy)."""
     jog = LaunchConfiguration('jog').perform(context)
     if jog == 'none':
         return []
@@ -106,6 +108,9 @@ def _jog_nodes(context):
                   output='screen')]
     if jog == 'keyboard':
         nodes.append(Node(package='arm_teleop', executable='keyboard_pad', name='keyboard_pad',
+                          output='screen'))
+    elif jog == 'xinput':
+        nodes.append(Node(package='arm_teleop', executable='xinput_pad', name='xinput_pad',
                           output='screen'))
     else:
         # autorepeat: keep publishing at 50 Hz while the sticks are held still, so
@@ -144,9 +149,10 @@ def generate_launch_description():
             description='Run paths on: none (preview only), fake (Python fake board), '
                         'or serial (the real board)'),
         DeclareLaunchArgument(
-            'jog', default_value='none', choices=['none', 'keyboard', 'joy'],
+            'jog', default_value='none', choices=['none', 'keyboard', 'xinput', 'joy'],
             description='Live jogging (needs arm:=fake or serial): keyboard (the keyboard '
-                        'pad window) or joy (the Xbox controller)'),
+                        'pad window), xinput (the Xbox controller, read on Windows: use '
+                        'this in WSL) or joy (the Xbox controller through joy_node)'),
         DeclareLaunchArgument(
             'port', default_value='/dev/octopus',
             description='Serial port of the board, for arm:=serial'),

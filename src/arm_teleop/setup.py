@@ -24,6 +24,7 @@ setup(
         'console_scripts': [
             'teleop = arm_teleop.teleop_node:main',
             'keyboard_pad = arm_teleop.keyboard_pad:main',
+            'xinput_pad = arm_teleop.xinput_pad:main',
         ],
     },
 )

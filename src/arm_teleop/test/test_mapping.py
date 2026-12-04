@@ -6,6 +6,12 @@ import pytest
 
 from arm_teleop.mapping import ZERO, Mapping, Teleop
 
+DZ = Mapping.load(Path(__file__).resolve().parent.parent / 'config' / 'xbox.yaml')
+
+
+def scaled(v, dz):
+    return (abs(v) - dz) / (1 - dz) * (1 if v > 0 else -1)
+
 XBOX = Path(__file__).resolve().parent.parent / 'config' / 'xbox.yaml'
 REST_AXES = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]    # sticks centred, triggers released
 NO_BUTTONS = [0] * 15
@@ -46,14 +52,31 @@ def test_mapping_when_unlocked(teleop):
     unlock(teleop)
     # left up, left stick pushed left, RT fully, right stick left and down, RB
     out = teleop.on_joy(axes(a1=1.0, a0=0.5, a5=-1.0, a2=1.0, a3=-0.5), buttons(RB), 0.1)
-    assert out == pytest.approx((1.0, 0.5, 1.0, 1.0, -0.5, 1.0))
+    half = scaled(0.5, DZ.deadzone)
+    assert out == pytest.approx((1.0, half, 1.0, 1.0, -half, 1.0))
     out = teleop.on_joy(axes(a4=0.0), buttons(LB), 0.12)       # LT half, LB
-    assert out == pytest.approx((0, 0, -0.5, 0, 0, -1.0))
+    assert out == pytest.approx((0, 0, -scaled(0.5, DZ.trigger_deadzone), 0, 0, -1.0))
 
 
 def test_deadzone(teleop):
     unlock(teleop)
     assert teleop.on_joy(axes(a1=0.03, a2=-0.04), NO_BUTTONS, 0.1) == ZERO
+    # this pad's right-stick drift: stays still, and B still unlocks
+    assert teleop.on_joy(axes(a2=-0.168, a1=-0.025), NO_BUTTONS, 0.12) == ZERO
+    drift = axes(a2=-0.168)
+    teleop.on_joy(drift, buttons(B), 0.14)                 # lock
+    teleop.on_joy(drift, NO_BUTTONS, 0.16)
+    assert teleop.locked
+    teleop.on_joy(drift, buttons(B), 0.18)                 # unlock
+    teleop.on_joy(drift, NO_BUTTONS, 0.20)
+    assert not teleop.locked
+
+
+def test_deadzone_has_no_jump(teleop):
+    unlock(teleop)
+    just_out = teleop.on_joy(axes(a1=DZ.deadzone + 0.01), NO_BUTTONS, 0.1)[0]
+    assert 0 < just_out < 0.02
+    assert teleop.on_joy(axes(a1=-1.0), NO_BUTTONS, 0.12)[0] == pytest.approx(-1.0)
 
 
 def test_b_locks_at_once_and_unlocks_only_at_rest(teleop):
@@ -94,7 +117,8 @@ def test_trigger_ignored_until_seen_at_rest(teleop):
     assert not teleop.locked
     assert teleop.on_joy(quirk, NO_BUTTONS, 0.04) == ZERO        # Z doesn't move by itself
     teleop.on_joy(axes(a4=0.0), NO_BUTTONS, 0.06)                 # RT released: now trusted
-    assert teleop.on_joy(axes(a4=0.0, a5=0.0), NO_BUTTONS, 0.08)[2] == pytest.approx(0.5)
+    assert teleop.on_joy(axes(a4=0.0, a5=0.0), NO_BUTTONS, 0.08)[2] == pytest.approx(
+        scaled(0.5, DZ.trigger_deadzone))
 
 
 def test_fresh_teleop_ignores_triggers_never_seen_at_rest():

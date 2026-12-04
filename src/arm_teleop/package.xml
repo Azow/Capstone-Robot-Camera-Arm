@@ -3,7 +3,7 @@
 <package format="3">
   <name>arm_teleop</name>
   <version>0.0.0</version>
-  <description>Live jogging from a game controller: maps /joy to /arm/jog, with the B lock. Also a keyboard pad that stands in for the controller.</description>
+  <description>Live jogging from a game controller: maps /joy to /arm/jog, with the B lock. Also a keyboard pad that stands in for the controller, and an XInput pad that reads the controller on Windows (WSL).</description>
   <maintainer email="zachw@todo.todo">zachw</maintainer>
   <license>Apache-2.0</license>
 

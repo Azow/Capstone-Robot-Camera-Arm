@@ -26,5 +26,8 @@ buttons:
   focus_far: 9                 # LB: toward infinity
   focus_near: 10               # RB: toward close focus
 
-deadzone: 0.05                 # stick and trigger readings below this count as 0
+deadzone: 0.25                 # sticks: |reading| below this counts as 0; above it the output
+                               # ramps from 0 (no jump). Covers stick drift: this pad's right
+                               # stick rests at 0.17. XInput's recommendation is 0.24 / 0.27.
+trigger_deadzone: 0.05         # triggers: same, as a fraction of full press
 timeout: 0.15                  # s without /joy before locking (controller lost)

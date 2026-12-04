@@ -29,7 +29,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Bool
 
-from arm_teleop.mapping import Mapping
+from arm_teleop.mapping import Mapping, unrescale
 from arm_teleop.teleop_node import LOCKED_TOPIC, default_mapping
 
 RATE = 50.0          # Hz, like joy_node with autorepeat_rate 50
@@ -190,9 +190,10 @@ class KeyboardPad(QWidget):
         axes = [0.0] * size
         for name in ('x', 'y', 'pan', 'tilt'):
             axis, sign = m.sticks[name]
-            axes[axis] = sign * c[name]       # so arm_teleop reads back c[name]
+            axes[axis] = sign * unrescale(c[name], m.deadzone)   # arm_teleop reads back c[name]
         for name, axis in (('z_down', m.z_down), ('z_up', m.z_up)):
-            axes[axis] = m.trigger_rest + (m.trigger_full - m.trigger_rest) * c[name]
+            pressed = unrescale(c[name], m.trigger_deadzone)
+            axes[axis] = m.trigger_rest + (m.trigger_full - m.trigger_rest) * pressed
         buttons = [0] * (1 + max(m.lock, m.focus_far, m.focus_near))
         buttons[m.lock] = int(c['lock'])
         buttons[m.focus_far] = int(c['focus_far'])
