@@ -73,7 +73,7 @@ Ends with `! HOMED joint pos searched touches spread hard base noise` or
 `! FAULT code=HOME_FAILED joint reason=no_stall|spread|low_baseline|no_answer|diag_high ...`.
 `STOP` aborts it. `HOME <joint> TRACE` also streams `! SG` (each reading) and `! TOUCH`
 (each stop). Z and R read StallGuard over SPI, so their DIAG jumpers stay **off**; Focus
-reads it over UART and needs Driver2's DIAG jumper **fitted** (STOP_2).
+reads it over UART and needs Driver1's DIAG jumper **fitted** (STOP_1).
 
 **Tune it with arm_bench's Homing tab** (`ros2 run arm_bench motor_test`, bench build):
 
@@ -124,8 +124,8 @@ The whole firmware is one Arduino sketch, `arm_firmware/`:
 | Slot | Joint | Driver | Supply | Mode jumpers | Endstop |
 |---|---|---|---|---|---|
 | Driver0 | spare | | | | STOP_0 spare (e-stop later) |
-| Driver1 | Pitch | TMC2209 | 24 V | UART | STOP_1 |
-| Driver2 | Focus | TMC2209 | 24 V | UART | STOP_2 = its DIAG (stall), jumper fitted |
+| Driver1 | Focus | TMC2209 | 24 V | UART | STOP_1 = its DIAG (stall), jumper fitted |
+| Driver2 | Pitch | TMC2209 | 24 V | UART | STOP_2 |
 | Driver3 | Yaw | TMC2209 | 24 V | UART | STOP_3 |
 | Driver4 | R | TMC5160T Pro | 24 V | SPI | STOP_4 |
 | Driver5 | Z2 | TMC5160T Pro | 24 V | SPI | none (STOP_5 spare) |
@@ -144,7 +144,7 @@ Check all of these against the BTT Octopus manual for this board.
 - [ ] A large capacitor (≥1000 µF, ≥35 V) across the motor supply: the NEMA 23s push
       voltage back onto the shared 24 V rail when they slow down.
 - [ ] Each slot's mode jumpers match its driver: SPI for Driver4–7, UART for Driver1–3.
-- [ ] DIAG jumpers removed on every slot except Driver2 (Focus), which keeps its DIAG
+- [ ] DIAG jumpers removed on every slot except Driver1 (Focus), which keeps its DIAG
       jumper: focus will home by stall (D-36).
 - [ ] Driver orientation in the sockets (EN pin to EN): a reversed driver is destroyed.
 - [ ] `kRSense5160` in the `.ino`'s Settings section (0.075 Ω, from BTT's wiki) matches the sense resistors
@@ -226,11 +226,11 @@ Bring-up commands, only while IDLE:
 | `DRIVERS` | Configures every driver and checks it answers. Needs motor power. Run again after motor power is cycled (drivers forget their settings). |
 | `SPIN <joint> <steps> [rate]` | Move one joint at a constant rate (steps/s, default 400, no acceleration). Negative steps reverse. Type anything to abort. Needs `ENABLE`; clears `homed`. |
 | `ENDSTOPS` | Raw endstop levels (pulled up: 1 = high, also what a disconnected sensor reads) |
-| `STALLSEEK FOCUS <steps> <rate> <sgthrs> <current_ma>` | **Bench build only.** Turn focus up to `<steps>` (signed) at a constant `<rate>` steps/s (max 20000), at `<current_ma>` (50..run current), until the TMC2209's StallGuard trips (`SG_RESULT <= 2 x sgthrs`, read on the DIAG pin STOP_2). DIAG is ignored for the first 100 ms. Prints `SG t=<ms> steps=<n> sg=<SG_RESULT>` about every 25 ms, then `OK result=stall\|limit\|aborted steps=<signed> t_ms=<ms> sg_min=<n>`. Type anything to abort. Needs `ENABLE` and `DRIVERS`; keeps the position (and `homed`); puts the run current back after. |
+| `STALLSEEK FOCUS <steps> <rate> <sgthrs> <current_ma>` | **Bench build only.** Turn focus up to `<steps>` (signed) at a constant `<rate>` steps/s (max 20000), at `<current_ma>` (50..run current), until the TMC2209's StallGuard trips (`SG_RESULT <= 2 x sgthrs`, read on the DIAG pin STOP_1). DIAG is ignored for the first 100 ms. Prints `SG t=<ms> steps=<n> sg=<SG_RESULT>` about every 25 ms, then `OK result=stall\|limit\|aborted steps=<signed> t_ms=<ms> sg_min=<n>`. Type anything to abort. Needs `ENABLE` and `DRIVERS`; keeps the position (and `homed`); puts the run current back after. |
 
 `ENABLE` / `DISABLE` switch **all** drivers. **Z falls when disabled unless supported.**
 
-Joints: `THETA Z R YAW PITCH FOCUS` (FOCUS is the lens focus motor on Driver2, D-35).
+Joints: `THETA Z R YAW PITCH FOCUS` (FOCUS is the lens focus motor on Driver1, D-35).
 
 ## First test, in order
 

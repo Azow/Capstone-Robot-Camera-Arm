@@ -219,7 +219,7 @@ joints:
     microsteps: 16
     transmission: {motor_teeth: 16, joint_teeth: 120}
     drivers:
-      - {name: PITCH, slot: 1, type: TMC2209, run_current_ma: 1100, invert_dir: false}
+      - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1100, invert_dir: false}
   FOCUS:
     # Lens focus ring, rad; 0 = the infinity stop, + toward close focus (lens.yaml).
     # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A
@@ -229,7 +229,8 @@ joints:
     # The whole 300 deg throw is 1.5 motor turns, and ends in hard stops on the lens.
     # No optical switch: focus homes into the infinity stop by stall detection (D-36). Its
     # slot keeps the DIAG jumper, so STOP_n reads the driver's stall output: moving FOCUS to
-    # another slot also means moving that jumper.
+    # another slot also means moving that jumper. 2026-12-08: Pitch and Focus swapped to match
+    # the real wiring (Focus on Driver1, Pitch on Driver2): the DIAG jumper goes on Driver1.
     # Flip invert_dir if + steps turn the ring toward infinity instead of close focus.
     urdf_name: Focus
     kind: focus
@@ -241,7 +242,7 @@ joints:
     microsteps: 16
     transmission: {motor_teeth: 60, joint_teeth: 108}      # lens gear ESTIMATED
     drivers:
-      - {name: FOCUS, slot: 2, type: TMC2209, run_current_ma: 1000, invert_dir: false}
+      - {name: FOCUS, slot: 1, type: TMC2209, run_current_ma: 1000, invert_dir: false}
     # Focus homes into the lens's INFINITY stop (D-36), ring angle 0. It may start there, so
     # it first turns `clearance` toward close focus. StallGuard4 over the slow driver UART
     # gives a reading per full step (1 deg of ring here) at most every 10 ms, so the readings

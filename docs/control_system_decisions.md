@@ -183,7 +183,7 @@ any USB pause would empty the board's queue.
 | D-13 | Power: every driver on 24 V (was 48 V for Theta/Z1/Z2/R) | Decided |
 | D-14 | Motor models, currents and step angles | Open (later) |
 | D-15 | Transmission per joint (gear ratio / belt / leadscrew) | Partly decided (Yaw, Pitch, Focus) |
-| D-16 | Driver slot assignment: Driver1–3 Pitch/Focus/Yaw, Driver4–7 R/Z2/Z1/Theta | Decided |
+| D-16 | Driver slot assignment: Driver1–3 Focus/Pitch/Yaw, Driver4–7 R/Z2/Z1/Theta | Decided |
 | D-17 | Z is driven by a belt and pulley system | Decided |
 | D-34 | Board: BTT Octopus with the STM32F446ZE; flashed from Arduino IDE with STM32CubeProgrammer | Decided |
 | D-35 | Lens focus is a sixth motor axis, set from the camera-to-focus-point distance | Decided |
@@ -264,7 +264,7 @@ The camera has a manual cine prime: a 7Artisans "Dream" T1.5 (the CAD shows the 
 35/50/75 mm all have a 300° focus throw with hard stops and 0.8 module gears). A NEMA 14 on
 the follow-focus mount turns the focus ring through a gear. There is no zoom.
 *Consequences:*
-- Focus is joint 6, `FOCUS`, on Driver2 (TMC2209, 24 V). Protocol v2 (section 4) adds it to
+- Focus is joint 6, `FOCUS`, on Driver1 (TMC2209, 24 V). Protocol v2 (section 4) adds it to
   every position list.
 - The PC owns the lens model, like every other unit conversion (D-06):
   `camera_path_ik/config/lens.yaml` turns camera-to-focus-point distance into a ring angle
@@ -309,8 +309,8 @@ joint's slot.
 | Slot | Joint | Driver | Supply | Mode jumper | Homing input |
 |---|---|---|---|---|---|
 | Driver0 | spare | | | | STOP_0 (PG6) spare (e-stop later) |
-| Driver1 | Pitch | TMC2209 | 24 V | UART | STOP_1 (PG9) |
-| Driver2 | Focus | TMC2209 | 24 V | UART | STOP_2 (PG10) = this driver's DIAG (stall), jumper **fitted** (D-36) |
+| Driver1 | Focus | TMC2209 | 24 V | UART | STOP_1 (PG9) = this driver's DIAG (stall), jumper **fitted** (D-36) |
+| Driver2 | Pitch | TMC2209 | 24 V | UART | STOP_2 (PG10) |
 | Driver3 | Yaw | TMC2209 | 24 V | UART | STOP_3 (PG11) |
 | Driver4 | R | TMC5160T Pro | 24 V | SPI | STOP_4 (PG12) |
 | Driver5 | Z2 | TMC5160T Pro | 24 V | SPI | none (follows Z1; STOP_5 spare) |
@@ -474,7 +474,7 @@ optical gate on the ring. Focus homes by driving toward infinity at low current 
 TMC2209's StallGuard4 trips; that stop is ring angle 0.
 *Consequences:*
 - Exception to D-20 (switches on every axis), for this axis only.
-- Driver2's DIAG jumper stays **fitted** so the stall output reaches STOP_2 as an input
+- Driver1's DIAG jumper stays **fitted** so the stall output reaches STOP_1 as an input
   (D-29's polling concern doesn't apply). The TMC2209 is already in StealthChop, which
   StallGuard4 needs.
 - Needs tuning on the real lens (`SGTHRS`, `TCOOLTHRS`, homing speed and current); ignore the
@@ -488,7 +488,7 @@ TMC2209's StallGuard4 trips; that stop is ring angle 0.
   `BENCH_TESTS` switch.
 - 2026-12-08, homing built: Focus uses D-38's sequence and detector (arm.yaml `homing:` for
   FOCUS, `HOME FOCUS`). The TMC2209's SG_RESULT is read over its UART (about 6 ms a read, so
-  at most every 10 ms) for the drop; its DIAG pin (STOP_2, jumper fitted), set by `SGTHRS` =
+  at most every 10 ms) for the drop; its DIAG pin (STOP_1, jumper fitted), set by `SGTHRS` =
   the `sgt` key, is the backstop and is checked from the step interrupt. A DIAG already high
   before the move is `HOME_FAILED reason=diag_high` (jumper missing or SGTHRS too high). The
   stop is infinity, ring angle 0.
@@ -814,5 +814,6 @@ Each step is testable on its own before the next. Status in brackets.
 | 2026-11-07 | Yaw, Pitch and Focus transmissions recorded from the CAD and McMaster parts (D-15); `arm.yaml` updated. |
 | 2026-11-07 | Slots reassigned (D-16): Focus/Pitch/Yaw on Driver1–3, R/Z2/Z1/Theta on Driver4–7; endstops moved to match each slot (Focus's stall input is now STOP_1). |
 | 2026-11-07 | Pitch and Focus swapped (Pitch on Driver1, Focus on Driver2). Firmware now derives each endstop from its driver's slot. Every driver on one 24 V supply (D-13). |
+| 2026-12-08 | Pitch and Focus swapped back to match the real wiring (Focus on Driver1, Pitch on Driver2; the 11-07 table had them the wrong way round). Focus's DIAG jumper and stall input move to Driver1 / STOP_1. |
 | 2026-12-08 | Z and R home by StallGuard2 into hard stops, Z up and R in, one joint at a time (D-38; supersedes D-20/D-21/D-25 for Z and R). Protocol: `HOMECFG`, `HOME <joint>`, `STATUS found=`, `HELLO homing=stall`, `NO_ANSWER`; no watchdog while homing. Firmware v3 0.7. |
 | 2026-12-08 | Stall detection made relative (learned baseline, drop, filter, confirm) with a fast search then 3 slow touches (median, spread check); Focus homing built on it (D-36). Protocol: `HOMECFG` reshaped (fast_rate, retouch; sgt/current moved), new `HOMESG`, `HOME <joint> TRACE`, bench `SGSCAN`; events `SG`, `TOUCH`, `SCANNED`; `HOMED`/`HOME_FAILED` fields. arm_bench Homing tab. Firmware v3 0.8. |
