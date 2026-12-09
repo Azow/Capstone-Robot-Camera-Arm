@@ -5,6 +5,7 @@ board directly. Everything runs on one thread: call poll() regularly and the
 command methods in between.
 """
 
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -71,6 +72,9 @@ class ArmBridge:
         self._queue_size = 0               # the board's segment queue, from HELLO
         self.caps = {}                     # the board's caps from HELLO (p.V2_CAPS keys)
         self.proto = None                  # the board's protocol version
+        self.homeable = []                 # board names of the joints HOME can home (D-38)
+        self.sg_events = None              # a list: SG/TOUCH/SCANNED events are appended to it,
+        #                                    and HOMED/FAULT/STOPPED too (how a trace ends)
 
     # ----- connection --------------------------------------------------------
 
@@ -108,10 +112,12 @@ class ArmBridge:
                     raise LinkError(f'{j.name} needs {rate} steps/s, the board tops out at '
                                     f'{board_max}; lower max_velocity in the config')
                 link.check('LIMITS', j.name, lo, hi, rate)
+            homeable = self._send_homing(link, hello.values.get('homing'))
         except LinkError:
             link.close()
             raise
         self.link = link
+        self.homeable = homeable
         self.log(f'Connected to the board on {self.port} '
                  f'(firmware {hello.values.get("fw", "?")})')
         self.message = 'Connected'
@@ -129,11 +135,31 @@ class ArmBridge:
                             'since it was configured): reset the board')
         raise LinkError(f'COMMIT refused: {reply.code} {reply.message}'.strip())
 
+    def _send_homing(self, link, method):
+        """HOMECFG and HOMESG for every joint with a `homing:` block, if the board can home that way
+        (HELLO's homing=). Returns the joints sent."""
+        joints = [j for j in self.config.joints if j.homing]
+        if not joints:
+            return []
+        if method != 'stall':
+            self.log('This firmware cannot home (no homing= in HELLO): use Set home here')
+            return []
+        spin = self.caps['max_spin_rate']
+        for j in joints:
+            args = j.homecfg_args()
+            if max(args[2], args[3]) > spin:
+                raise LinkError(f'{j.name} homes at {max(args[2], args[3])} steps/s, the board\'s '
+                                f'homing tops out at {spin}; lower its homing speeds in the config')
+            link.check('HOMECFG', *args)
+            link.check('HOMESG', *j.homesg_args())
+        return [j.name for j in joints]
+
     def _disconnect(self, reason):
         if self.link:
             self.link.close()
         self.link = None
         self.board = {}
+        self.homeable = []
         if self.run:
             self.run = None
         self.jog = None
@@ -216,6 +242,15 @@ class ArmBridge:
         self._say(message)
 
     def _on_event(self, event):
+        if self.sg_events is not None and event.name in (p.HOMED, p.EVENT_FAULT, p.STOPPED):
+            self.sg_events.append(event)
+        if event.name in p.TRACE_EVENTS:
+            if self.sg_events is not None:
+                self.sg_events.append(event)
+            if event.name != p.SCANNED:
+                return
+            self._say(f'Scan finished{" (stalled)" if event.values.get("hard") == "1" else ""}')
+            return
         if self.jog:
             self._on_jog_event(event)
             return
@@ -234,10 +269,61 @@ class ArmBridge:
             if was_running or event.name != p.STOPPED:
                 self._say(text)
         elif event.name == p.HOMED:
-            self._say('Homed')
+            self._say(self._homed_text(event.values))
         elif event.name == p.EVENT_FAULT:
             self.run = None
-            self._say(f'Board fault: {event.values.get("code", "?")}. Clear it and home again.')
+            self._say(self._fault_text(event.values))
+
+    def _joint_of(self, values):
+        try:
+            return self.config.joint(values.get('joint', ''))
+        except KeyError:
+            return None
+
+    def _distance(self, j, steps):
+        value = abs(int(steps)) / abs(j.steps_per_unit)
+        return f'{value * 1000:.1f} mm' if j.unit == 'm' else f'{math.degrees(value):.1f} deg'
+
+    def _homed_text(self, values):
+        j = self._joint_of(values)
+        if j is None:
+            return 'Homed'
+        text = (f'{j.urdf_name} homed: found its stop after '
+                f'{self._distance(j, values.get("searched", 0))}')
+        touches = values.get('touches', '-')
+        if touches != '-':
+            text += (f'; {len(touches.split(","))} touches within '
+                     f'{self._distance(j, values.get("spread", 0))}')
+        text += f' (StallGuard baseline {values.get("base", "?")} ± {values.get("noise", "?")}'
+        hard = int(values.get('hard', 0) or 0)
+        if hard:
+            text += f'; {hard} caught by the backstop, not the drop: check the tuning'
+        text += ')'
+        if self.board.get('homed') != '1':
+            text += '. The other joints: Arm ▾ → Set home here'
+        return text
+
+    def _fault_text(self, values):
+        code = values.get('code', '?')
+        j = self._joint_of(values)
+        if code != p.HOME_FAILED or j is None:
+            return f'Board fault: {code}. Clear it and home again.'
+        reason = values.get('reason', '?')
+        where = 'the first search' if values.get('pass', '0') == '0' else \
+            f'touch {values.get("pass")}'
+        why = {
+            'no_stall': f'no stall in {where} (StallGuard baseline {values.get("base", "?")}: '
+                        'lower drop, or check sgt and speed)',
+            'spread': f'the touches spread {self._distance(j, values.get("spread", 0))}, more '
+                      'than max_spread',
+            'low_baseline': f'StallGuard read only {values.get("base", "?")} while moving freely '
+                            f'in {where} (raise sgt, or it started against the stop)',
+            'no_answer': 'a driver stopped answering',
+            'diag_high': "the driver's DIAG pin read high before any stall (is its DIAG "
+                         'jumper fitted?)',
+        }.get(reason, reason)
+        return (f'Homing {j.urdf_name} failed: {why}. Positions are lost: Clear fault, then '
+                'home again.')
 
     # ----- commands (return (ok, message)) ----------------------------------
 
@@ -282,19 +368,58 @@ class ArmBridge:
                   ' (motor power off, wrong jumper, or empty slot?)')
         return True, 'OK'
 
-    def home(self):
-        ok, message = self._command('HOME')
+    def home(self, joint, trace=False):
+        """Home one joint (board or URDF name) by its arm.yaml `homing:` (D-38). The board
+        replies at once; HOMED or FAULT follows. trace: the board sends an SG event per
+        StallGuard reading (collected in sg_events)."""
+        try:
+            j = self.config.joint(joint)
+        except KeyError as e:
+            return False, str(e.args[0])
+        if not self.link:
+            return False, 'Not connected to the board'
+        if j.name not in self.homeable:
+            return False, (f'{j.urdf_name} has no homing: in the config' if j.homing is None
+                           else 'This firmware cannot home')
+        if self.jog_enabled:
+            return False, 'Turn Jog off first'
+        if self.run:
+            return False, 'Wait for the arm to stop first'
+        try:
+            self._read_status()   # the last poll may predate Motors on
+        except LinkError as e:
+            self._disconnect(e)
+            return False, str(e)
+        if self.board.get('enabled') != '1':
+            return False, 'Turn the motors on first'
+        ok, message = self._command('HOME', j.name, *(['TRACE'] if trace else []))
         if ok:
-            self._say('Homing...')
-        elif 'NOT_IMPLEMENTED' in message:
-            message = 'This firmware cannot home yet (build step 5)'
+            self._say(f'Homing {j.urdf_name}…')
         return ok, message
 
     def assume_homed(self):
-        """Bench testing only: tell the board it's sitting at the home position."""
-        ok, message = self._command('SETPOS', *([0] * len(p.JOINTS)))
+        """Tell the board the arm is sitting at its home position, for the joints that have
+        no homing yet. Joints that HOME found (STATUS found=) keep the position it gave them."""
+        if not self.link:
+            return False, 'Not connected to the board'
+        try:
+            self._read_status()
+        except LinkError as e:
+            self._disconnect(e)
+            return False, str(e)
+        steps = [0] * len(p.JOINTS)
+        found = self.board.get('found', '').split(',')
+        kept = []
+        if len(found) == len(p.JOINTS):
+            pos = p.parse_positions(self.board['pos'])
+            for i, f in enumerate(found):
+                if f == '1':
+                    steps[i] = pos[i]
+                    kept.append(self.config.joints[i].urdf_name)
+        ok, message = self._command('SETPOS', *steps)
         if ok:
-            self._say('Told the board it is at home (bench testing)')
+            self._say('Told the board the arm is at home'
+                      + (f' (kept {", ".join(kept)} where homing put them)' if kept else ''))
         return ok, message
 
     def clear(self):
@@ -495,7 +620,7 @@ class ArmBridge:
         elif event.name == p.STOPPED:
             self._say('Stopped')
         else:
-            self._say(f'Board fault: {event.values.get("code", "?")}. Clear it and home again.')
+            self._say(self._fault_text(event.values))
 
 
 def _caps(values):

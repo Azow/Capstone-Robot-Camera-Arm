@@ -16,3 +16,7 @@ float64[] positions    # rad, or m for Z and R
 int32[] steps          # the board's raw step counts
 float64[] lower        # soft limits from arm_bridge's config
 float64[] upper
+bool[] found           # the position came from homing (HOME), since it was last lost
+
+string[] homeable      # URDF names of the joints that can home (/arm/home_joint); empty if
+                       # not connected or the firmware can't

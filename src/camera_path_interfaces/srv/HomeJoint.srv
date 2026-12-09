@@ -1,0 +1,6 @@
+# Home one joint of the real arm by its arm.yaml homing: block (D-38: StallGuard into a hard
+# stop). Returns once the board has started; ArmStatus.message says how it went.
+string joint          # URDF joint name, one of ArmStatus.homeable
+---
+bool success
+string message

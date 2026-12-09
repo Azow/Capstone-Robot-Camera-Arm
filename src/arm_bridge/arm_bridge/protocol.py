@@ -43,6 +43,8 @@ OUT_OF_LIMITS = 'OUT_OF_LIMITS'
 TOO_FAST = 'TOO_FAST'
 NOT_IMPLEMENTED = 'NOT_IMPLEMENTED'
 NOT_CONFIGURED = 'NOT_CONFIGURED'   # v3: no driver table committed yet
+NO_ANSWER = 'NO_ANSWER'             # a driver didn't answer (DRIVERS, HOME)
+HOME_FAILED = 'HOME_FAILED'         # FAULT code: HOME found no stall, or lost a driver
 
 # Events.
 DONE = 'DONE'
@@ -50,6 +52,10 @@ STOPPED = 'STOPPED'
 UNDERRUN = 'UNDERRUN'
 WATCHDOG = 'WATCHDOG'
 HOMED = 'HOMED'
+SG = 'SG'               # a StallGuard reading while homing with TRACE, or SGSCAN (bench)
+TOUCH = 'TOUCH'         # homing with TRACE: an approach found the stop
+SCANNED = 'SCANNED'     # SGSCAN finished (bench)
+TRACE_EVENTS = (SG, TOUCH, SCANNED)
 EVENT_FAULT = 'FAULT'
 
 

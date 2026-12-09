@@ -17,9 +17,9 @@
 #                 +/-WIDE_STEPS). min/max are kept for when it is turned off.
 #   min, max      soft limits, rad or m (the board gets them in steps). FOCUS has none here:
 #                 0 .. radians(lens.yaml throw_deg).
-#   home          joint position the board calls step 0, rad or m. For now (no homing yet)
+#   home          joint position the board calls step 0, rad or m. For joints with no homing
 #                 this is the rest position the arm is placed in by hand before "Set home
-#                 here" (D-27). Once homing exists it becomes each gate's position.
+#                 here" (D-27). A joint with a homing: block gets its position from homing.
 #   max_velocity  rad/s or m/s; paths faster than this are refused. Also the URDF velocity.
 #   max_accel     rad/s^2 or m/s^2; times the move to a path's start. Live jogging never
 #                 asks a joint for more than max_velocity / max_accel (they are the
@@ -30,6 +30,41 @@
 #   drivers       Octopus slot (Driver n), TMC5160 or TMC2209, run current in mA RMS, and
 #                 invert_dir. Every driver on a joint gets the same current (D-12). The first
 #                 driver's slot carries the joint's endstop.
+#   homing        optional (D-38, D-36): HOME <joint> finds a hard stop by StallGuard: TMC5160
+#                 drivers (StallGuard2 over SPI, no DIAG jumper) or one TMC2209 (StallGuard4
+#                 over UART, its DIAG jumper fitted as a backstop). Units are the joint's.
+#                 Sequence: clearance away from the stop -> first search at fast_speed ->
+#                 `touches` x (back off retouch, approach at speed) -> the median touch is
+#                 stop_at -> back off. `ros2 run arm_config arm_config_show` prints it all.
+#                 Tune it in arm_bench's Homing tab.
+#     The moves:
+#       direction   +1 / -1, the way to the stop
+#       fast_speed  the first search: finds the stop roughly, over the whole range
+#       speed       the touches. StallGuard2 needs about 1 motor rev/s or more (0.04 m/s on a
+#                   40 mm/rev pulley); StallGuard4 (TMC2209, StealthChop) works slower
+#       accel       ramp at both ends of every move; higher = a shorter blind distance
+#       search      longest first search; no stall by then = FAULT HOME_FAILED no_stall
+#       stop_at     the joint's position against the stop (the soft limit on that side must
+#                   not be past it)
+#       backoff     moved off the stop at the end: homing ends at stop_at - direction x backoff
+#       clearance   optional: moved AWAY from the stop first, for a joint that starts against
+#                   it. Not checked against the far stop.
+#       touches     slow approaches after the first search (0: use the first search alone)
+#       retouch     backed off before each touch
+#       max_spread  touches further apart than this = FAULT HOME_FAILED spread (0: no check)
+#     The stall detection (each approach learns its own baseline):
+#       learn       StallGuard readings (one per full step) that make the baseline, once at
+#                   speed and settled (60 ms)
+#       drop        stall = the average of `filter` readings this fraction under the baseline
+#                   (and at least 4 noise sigmas), `confirm` averages in a row. 0 = only the
+#                   backstop below
+#       sgt         TMC5160 SGT -64..63: sets the readings' range (higher = higher readings);
+#                   aim for a free-running baseline around 300-500. Its own stall flag (a 0
+#                   reading) is the backstop. TMC2209 SGTHRS 0..255: the backstop, DIAG trips
+#                   at a reading <= 2 x sgt; keep it well under the baseline
+#       current_ma  driver current while homing (up to the run current)
+#     arm_config refuses a retouch (at speed) or clearance (at fast_speed) shorter than the
+#     blind distance: ramp + settle + learn/filter/confirm readings.
 #
 # TEMPORARY: THETA, YAW and PITCH are continuous for testing.
 
@@ -95,6 +130,27 @@ joints:
     drivers:                     # Z1 first: Z's endstop is on Z1's slot
       - {name: Z1, slot: 6, type: TMC5160, run_current_ma: 2000, invert_dir: false}
       - {name: Z2, slot: 5, type: TMC5160, run_current_ma: 2000, invert_dir: false}
+    # Z homes UP into its top hard stop (D-38): there the stop is firm, and gravity keeps
+    # the belt's slack on the other side. A stall on either Z driver stops it. Every number
+    # is a starting GUESS to tune on the arm; stop_at is the soft max until the real top is
+    # measured.
+    homing:
+      direction: 1
+      fast_speed: 0.1
+      speed: 0.04
+      accel: 0.5
+      search: 0.8                # the whole range (-0.3..0.45) and a little more
+      stop_at: 0.45              # MEASURE
+      backoff: 0.005
+      touches: 3
+      retouch: 0.02
+      max_spread: 0.0005
+      learn: 16
+      drop: 0.4
+      filter: 3
+      confirm: 2
+      sgt: 0                     # GUESS: tune for a baseline of ~300-500
+      current_ma: 1600           # GUESS: enough to lift the arm
   R:
     # Lin Engineering X5718-077-20 NEMA 23, 467 oz-in, 2.0 A rated, 2.3 ohm, bipolar 4-lead.
     # 1500 mA = 75% of rated. Same belt GUESS as Z. Rests fully retracted (D-27).
@@ -110,6 +166,27 @@ joints:
     transmission: {belt_pitch_mm: 2.0, pulley_teeth: 20}   # GUESS
     drivers:
       - {name: R, slot: 4, type: TMC5160, run_current_ma: 1500, invert_dir: false}
+    # R homes IN, to fully retracted (D-38). It usually starts there (the rest position),
+    # so it first moves out `clearance` to get up to speed before it reaches the stop.
+    # Every number is a starting GUESS to tune on the arm.
+    homing:
+      direction: -1
+      fast_speed: 0.1
+      speed: 0.04
+      accel: 0.5
+      search: 0.45               # the whole range (0..0.39), the clearance and a little more
+      stop_at: 0.0               # fully retracted = R's min and home
+      backoff: 0.005
+      clearance: 0.03
+      touches: 3
+      retouch: 0.02
+      max_spread: 0.0005
+      learn: 16
+      drop: 0.4
+      filter: 3
+      confirm: 2
+      sgt: 0                     # GUESS: tune for a baseline of ~300-500
+      current_ma: 1100           # GUESS
   YAW:
     # 17HS4401 NEMA 17, 40 N*cm, 1.5 A rated. From the CAD + McMaster parts (2026-11-07):
     # GT3 277-tooth ring on the gimbal, 3MGT 20-tooth motor pulley (McMaster 3764N128).
@@ -165,3 +242,26 @@ joints:
     transmission: {motor_teeth: 60, joint_teeth: 108}      # lens gear ESTIMATED
     drivers:
       - {name: FOCUS, slot: 2, type: TMC2209, run_current_ma: 1000, invert_dir: false}
+    # Focus homes into the lens's INFINITY stop (D-36), ring angle 0. It may start there, so
+    # it first turns `clearance` toward close focus. StallGuard4 over the slow driver UART
+    # gives a reading per full step (1 deg of ring here) at most every 10 ms, so the readings
+    # are few: learn is short, the retouch long. sgt (SGTHRS) is the DIAG backstop.
+    # Starting values from the focus stall test's defaults (30 deg/s, SGTHRS 30, 180 mA).
+    homing:
+      direction: -1
+      fast_speed: 1.0            # rad/s of ring (57 deg/s)
+      speed: 0.52                # 30 deg/s
+      accel: 10.0
+      search: 6.0                # the whole 300 deg throw, the clearance and a margin
+      stop_at: 0.0               # the infinity stop
+      backoff: 0.03
+      clearance: 0.45
+      touches: 3
+      retouch: 0.4
+      max_spread: 0.03           # 1.7 deg
+      learn: 8
+      drop: 0.4
+      filter: 2
+      confirm: 2
+      sgt: 30                    # SGTHRS: DIAG at SG <= 60
+      current_ma: 180

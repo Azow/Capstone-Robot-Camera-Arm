@@ -33,6 +33,21 @@ def show():
         for d in j.drivers:
             print(f'  driver {d.name}: slot {d.slot} {d.type} {d.run_current_ma} mA'
                   f'{"  inverted" if d.invert_dir else ""}')
+        h = j.homing
+        if h:
+            u = j.unit
+            print(f'  homing ({h.method}): {"+" if h.direction > 0 else "-"} to the stop at '
+                  f'{h.stop_at:g} {u}; first search {h.fast_speed:g} {u}/s (at most '
+                  f'{h.search:g}), then {h.touches} touches at {h.speed:g} {u}/s from '
+                  f'{h.retouch:g} back (spread at most {h.max_spread:g}); ends at {h.end:g}')
+            print(f'    stall: {h.drop:.0%} under the baseline of {h.learn} readings, '
+                  f'average of {h.filter}, {h.confirm} in a row; sgt {h.sgt}, '
+                  f'{h.current_ma} mA; clearance {h.clearance:g}')
+            blind = j.blind_distance(h.speed)
+            print(f'    blind distance: {blind:.4g} {u} at speed, '
+                  f'{j.blind_distance(h.fast_speed):.4g} at fast_speed')
+            print('  HOMECFG ' + ' '.join(str(v) for v in j.homecfg_args()))
+            print('  HOMESG ' + ' '.join(str(v) for v in j.homesg_args()))
     units = {'lateral': 'm', 'z': 'm', 'pan': 'rad', 'tilt': 'rad', 'focus': 'rad'}
     print('\njog (camera limits): ' + ('none (live jogging unavailable)' if cfg.jog is None
                                        else ''))
@@ -42,7 +57,7 @@ def show():
 
 
 def lines(cfg):
-    """The DRIVER, COMMIT and LIMITS requests that configure the board (protocol v3), with
+    """The DRIVER, COMMIT, LIMITS, HOMECFG and HOMESG requests that configure the board (protocol v3), with
     '-' as the sequence number, as typed by hand."""
     rows = cfg.driver_rows()
     out = ['- DRIVER ' + ' '.join(str(v) for v in row) for row in rows]
@@ -50,6 +65,10 @@ def lines(cfg):
     for j in cfg.joints:
         lo, hi = j.step_limits()
         out.append(f'- LIMITS {j.name} {lo} {hi} {j.max_rate()}')
+    for j in cfg.joints:
+        if j.homing:
+            out.append('- HOMECFG ' + ' '.join(str(v) for v in j.homecfg_args()))
+            out.append('- HOMESG ' + ' '.join(str(v) for v in j.homesg_args()))
     return out
 
 

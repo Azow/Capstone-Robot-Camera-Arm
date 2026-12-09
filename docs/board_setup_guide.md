@@ -15,7 +15,7 @@ They can be the same Windows machine. Background and design decisions:
 > - **Every driver runs from 24 V; never connect a higher motor voltage.** The TMC2209s (Driver1–3) are destroyed above about 29 V.
 > - A driver plugged in backwards is destroyed. Check orientation before power-on.
 > - **Z drops when the motors are off** unless the carriage is supported.
-> - Homing and the e-stop aren't written yet. Keep a hand on the motor power switch.
+> - Homing (Z, R, Focus) is written but untested on the arm, and the e-stop isn't written yet. Keep a hand on the motor power switch.
 
 ---
 
@@ -136,7 +136,11 @@ RViz and the path editor open. In the editor's **Arm** row:
 1. The status should no longer say **Not connected**. If it does, see Troubleshooting.
 2. **Put the arm in its home position by hand:** Theta 0, **Z at the bottom**, **R fully in**,
    Yaw 0, Pitch 0.
-3. **Motors on**, then **Set home here**.
+3. **Motors on**, then **Home ▾ → Home R**, **Home ▾ → Home Z** and **Home ▾ → Home
+   Focus** (each finds its hard stop fast, then touches it 3 times slowly; first time: tune
+   it in arm_bench's Homing tab, see firmware/README.md, "Stall homing"). Then **Arm ▾ → Set
+   home here** for Theta, Yaw and Pitch: it keeps Z, R and Focus where homing put them.
+   (Before homing is tuned, Set home here alone also works.)
 4. **Manual jogging**: move each joint a small step. Check the direction, and that the
    distance roughly matches what you asked for.
 5. Load or make a slow path, then **Run on arm**. **Stop** (or Esc) stops it at any time.

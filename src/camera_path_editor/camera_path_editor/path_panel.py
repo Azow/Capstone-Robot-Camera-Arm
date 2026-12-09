@@ -9,8 +9,9 @@ speed, and a slider to scrub along the path) move the arm.
 Layout (docs/ui_tidy_plan.md): an Arm bar on top, then two tabs.
 
 - Arm bar, when an arm was chosen in the start-up window (or arm_bridge is
-  heard from): the board's status, Motors on/off, Home, Stop (Esc), Clear fault
-  when there is one, and an Arm menu with Set home here (bench) and Joint
+  heard from): the board's status, Motors on/off, Home ▾ (one joint at a time, from
+  the joints arm.yaml gives a homing: block), Stop (Esc), Clear fault when there is
+  one, and an Arm menu with Set home here (for the joints with no homing) and Joint
   jogging (jog_panel.py: one joint at a time, for testing and planning).
 - Planner tab: the path toolbar, the table, and the playback bar. Play and the
   slider are preview-only; Run on arm (at the playback bar's end) moves the arm,
@@ -36,6 +37,7 @@ import rclpy
 from camera_path_interfaces.msg import (
     ArmStatus, PathIkStatus, PathRow, PathTable, PlaybackState,
 )
+from camera_path_interfaces.srv import HomeJoint
 from python_qt_binding.QtCore import QEvent, QRect, Qt, QTimer
 from python_qt_binding.QtGui import QColor, QFont, QKeySequence, QPalette
 from python_qt_binding.QtWidgets import (
@@ -73,6 +75,7 @@ DEFAULT_PLAYBACK_SPEED = '1x'
 ARM_STATUS_TOPIC = topics.ARM_STATUS
 ARM_SERVICES = topics.ARM_TRIGGERS   # all Trigger
 ARM_ENABLE_SERVICE = topics.ARM_ENABLE
+ARM_HOME_JOINT_SERVICE = topics.ARM_HOME_JOINT
 ARM_JOG_ENABLE_SERVICE = topics.ARM_JOG_ENABLE
 ARM_STALE_AFTER = 1.0       # s without an ArmStatus before the Arm bar is greyed out
 SPIN_MAX_CALLBACKS = 5      # per 20 ms Qt tick (an idle spin_once costs ~0.1 ms)
@@ -186,6 +189,7 @@ class PathPanel(QMainWindow):
         self._arm_clients = {name: node.create_client(Trigger, topics.arm_trigger(name))
                              for name in ARM_SERVICES}
         self._arm_enable_client = node.create_client(SetBool, ARM_ENABLE_SERVICE)
+        self._arm_home_client = node.create_client(HomeJoint, ARM_HOME_JOINT_SERVICE)
         self._arm_jog_client = node.create_client(SetBool, ARM_JOG_ENABLE_SERVICE)
         node.create_subscription(ArmStatus, ARM_STATUS_TOPIC, self._on_arm_status, 1)
         self._arm_status = None
@@ -822,9 +826,9 @@ class PathPanel(QMainWindow):
                                        'Turning them off loses the home position (Z can fall).')
         self._motors_button.clicked.connect(self._on_motors_clicked)
         self._home_button = QPushButton('Home')
-        self._home_button.setToolTip('Find every joint\'s home switch (Pitch, Yaw, Theta, Z, R).\n'
-                                     'Put the arm in its rest position first.')
-        self._home_button.clicked.connect(lambda: self._arm_call('home'))
+        self._home_menu = QMenu(self)
+        self._home_button.setMenu(self._home_menu)
+        self._homeable = None     # the joints listed in the menu
         self._clear_button = QPushButton('Clear fault')
         self._clear_button.clicked.connect(lambda: self._arm_call('clear'))
         self._stop_button = QPushButton(style.standardIcon(QStyle.SP_MediaStop), 'STOP')
@@ -843,8 +847,9 @@ class PathPanel(QMainWindow):
         menu.setToolTipsVisible(True)
         self._assume_action = menu.addAction('Set home here',
                                              lambda: self._arm_call('assume_homed'))
-        self._assume_action.setToolTip('Bench testing only: tell the board the arm is at its home\n'
-                                       'position now, without moving. Use until homing works.')
+        self._assume_action.setToolTip('Tell the board the arm is at its home position now,\n'
+                                       'without moving. Joints already homed (Home ▾) keep\n'
+                                       'the position homing gave them.')
         self._clear_action = menu.addAction('Clear fault', lambda: self._arm_call('clear'))
         menu.addSeparator()
         jog_action = menu.addAction('Joint jogging…', self._open_jog_window)
@@ -927,7 +932,8 @@ class PathPanel(QMainWindow):
         fault = s.connected and s.state == 'FAULT'
         self._motors_button.setText('Motors off' if s.enabled else 'Motors on')
         self._motors_button.setEnabled(idle or fault)
-        self._home_button.setEnabled(idle and s.enabled)
+        self._fill_home_menu(list(s.homeable))
+        self._home_button.setEnabled(idle and s.enabled and bool(s.homeable))
         self._assume_action.setEnabled(idle)
         self._run_button.setEnabled(idle and s.enabled and s.homed and not s.running
                                     and not s.jog_enabled)
@@ -946,8 +952,11 @@ class PathPanel(QMainWindow):
         if not s.connected:
             color, state = BAD_DOT, 'not connected to the board'
         else:
-            flags = [s.state.lower(), 'homed' if s.homed else 'not homed',
-                     'motors on' if s.enabled else 'motors off']
+            homed = 'homed' if s.homed else 'not homed'
+            found = [n for n, f in zip(s.joint_names, s.found) if f]
+            if found:
+                homed += f' ({", ".join(found)} found)'
+            flags = [s.state.lower(), homed, 'motors on' if s.enabled else 'motors off']
             if s.jogging:
                 flags.append('jogging')
             elif s.jog_enabled:
@@ -958,6 +967,28 @@ class PathPanel(QMainWindow):
             color = (BAD_DOT if fault else OK_DOT if s.enabled and s.homed else TODO_DOT)
         self._arm_dot.setStyleSheet(f'color: {color}')
         self._arm_label.setText(f'{state}   —   {s.message}' if s.message else state)
+
+    def _fill_home_menu(self, homeable):
+        """One Home <joint> entry per joint the bridge says can home."""
+        if homeable == self._homeable:
+            return
+        self._homeable = homeable
+        self._home_menu.clear()
+        for name in homeable:
+            self._home_menu.addAction(f'Home {name}', lambda n=name: self._home_joint(n))
+        if homeable:
+            self._home_button.setToolTip(
+                'Home one joint: it drives into its hard stop until the motor stalls\n'
+                '(StallGuard), takes that as its position, and backs off.\n'
+                'The joints with no homing: Arm ▾ → Set home here.')
+        else:
+            self._home_button.setToolTip('No joint can home: none has a homing: block in '
+                                         'arm.yaml,\nor the firmware can\'t home. '
+                                         'Use Arm ▾ → Set home here.')
+
+    def _home_joint(self, name):
+        self._arm_service_call(self._arm_home_client, HomeJoint.Request(joint=name),
+                               f'home {name}')
 
     def _on_motors_clicked(self):
         on = not (self._arm_status and self._arm_status.enabled)

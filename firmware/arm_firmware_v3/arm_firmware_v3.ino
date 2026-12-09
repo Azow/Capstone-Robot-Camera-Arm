@@ -57,7 +57,7 @@
 // Decisions D-10, D-12, D-16, D-35. The motors, currents and microsteps are in
 // src/arm_config/config/arm.yaml, not here.
 
-const char* const kFirmwareVersion = "0.6";
+const char* const kFirmwareVersion = "0.8";
 
 // Which firmware this is:
 //   1 = bench build: everything below plus the bench test commands (STALLSEEK, the focus stall
@@ -175,7 +175,7 @@ const uint32_t kWatchdogMs = 250;
 const uint32_t kMinSegmentUs = 1000;
 const uint32_t kMaxSegmentUs = 1000000;
 const int kMaxLine = 120;
-const int kMaxTokens = 10;  // SEG with a seq: 3 + kJointCount; DRIVER with a seq: 9
+const int kMaxTokens = 12;  // HOMECFG with a seq: 12; SEG with a seq: 3 + kJointCount
 
 // ----- Hardware constants -----
 const uint32_t kPulseNs = 200;    // STEP high time; TMC5160/2209 need about 100 ns
@@ -216,6 +216,91 @@ struct FastPin {
   uint32_t bit;
 };
 
+// ----- Homing (D-38, D-36): StallGuard into a hard stop -----
+const uint32_t kHomeSettleMs = 60;        // StallGuard ignored this long after reaching speed
+const uint32_t kUartSampleMs = 10;        // TMC2209: one StallGuard read over its UART ~6 ms
+const uint32_t kMaxHomeAccel = 1000000;   // steps/s^2
+const uint64_t kHomeMinRate = kOneStep * 100 / kTickHz;  // a ramped move's floor, 100 steps/s
+const float kNoiseSigmas = 4.0f;          // a drop must also be this many noise sigmas deep
+const uint16_t kMinBaseline = 30;         // a lower learned baseline is refused: sgt wrong, or
+                                          // the joint started against the stop
+const float kDriftDiv = 32.0f;            // the baseline follows slow drift, 1/32 a reading
+const uint8_t kMaxTouches = 5;
+const uint8_t kMaxFilter = 8;
+const uint8_t kMaxLearn = 64;
+
+// How a homing move ended.
+enum HomeResult : uint8_t { kHomeMoving, kHomeArrived, kHomeStalled, kHomeNotFound, kHomeStopped };
+
+// A joint's homing settings, all in steps: HOMECFG (the moves) and HOMESG (the StallGuard
+// detection), sent by arm_bridge from arm_config's arm.yaml `homing:`.
+struct HomeConfig {
+  bool set;           // HOMECFG received
+  bool sgSet;         // HOMESG received
+  int8_t dir;         // +1 / -1: the way to the hard stop
+  uint32_t rate;      // the touches, steps/s
+  uint32_t fastRate;  // the first search (finds the stop roughly)
+  uint32_t accel;     // steps/s^2
+  int32_t search;     // longest first search
+  int32_t stopPos;    // the joint's position against the stop
+  int32_t backoff;    // moved off the stop at the end
+  int32_t clearance;  // moved away from the stop first (0: none)
+  int32_t retouch;    // backed off before each touch
+  int16_t sgt;        // TMC5160: SGT -64..63, sets the reading's range (higher = higher
+                      // readings); TMC2209: SGTHRS 0..255, DIAG trips at SG <= 2 x SGTHRS
+  uint16_t current;   // mA RMS while homing
+  uint8_t dropPct;    // stall = the averaged reading this % under the baseline (0: off)
+  uint8_t filter;     // readings averaged
+  uint8_t confirm;    // averages in a row under the threshold
+  uint8_t learn;      // readings that make the baseline
+  uint8_t touches;    // slow approaches after the first search (0: that search alone)
+  int32_t maxSpread;  // touches further apart than this: HOME_FAILED (0: no check)
+};
+
+// One driver's StallGuard readings during one approach: learn a baseline, then watch for a
+// drop below it.
+struct SgTrack {
+  uint32_t n;      // readings learned
+  float sum;
+  float sumSq;
+  float base;      // once learned
+  float noise;     // standard deviation of the learned readings
+  float thr;       // the current trip level
+  uint16_t window[kMaxFilter];
+  uint8_t filled;
+  uint8_t next;
+  uint8_t below;   // averages in a row under thr
+};
+
+// One single-joint move of the homing sequence, stepped by Motion::tick() while HOMING.
+// The main loop fills it in while `result` is not kHomeMoving, then sets kHomeMoving; from
+// then on only the interrupt writes it, apart from `stall` (the main loop saw a stall) and
+// `diagArmed` (the main loop starts watching the TMC2209's DIAG pin).
+struct HomeMove {
+  int joint = 0;
+  int8_t dir = 1;
+  bool toTarget = false;  // true: exactly `total` steps, ramped at both ends;
+                          // false: a search, where `total` is only the cap
+  int32_t total = 0;
+  uint64_t target = 0;    // top speed, 1/2^32 steps per tick
+  uint64_t accel = 0;     // speed change per tick, same units
+  FastPin diag = {};
+  volatile int32_t done = 0;
+  volatile bool atSpeed = false;
+  volatile bool stall = false;
+  volatile bool diagArmed = false;
+  volatile bool hard = false;  // ended by the DIAG pin
+  volatile bool stop = false;  // STOP arrived while HOMING (set by tick())
+  volatile uint8_t result = kHomeArrived;
+  // Interrupt only.
+  uint64_t rate = 0;
+  uint64_t phase = 0;
+  int32_t rampSteps = 0;  // steps taken while speeding up: slow down when that many are left
+  bool slowing = false;
+  uint8_t slowResult = kHomeStopped;
+};
+
+
 // STOP_n index for a joint: the slot of its first driver in the driver table.
 //
 // Keep this (and every other function) below the type definitions above. The Arduino IDE
@@ -240,6 +325,8 @@ uint8_t jointEndstop(Joint j) {
 // - tick() only changes the state out of RUNNING and STOPPING; the main loop only changes
 //   it out of IDLE, HOMING and FAULT. A stop is a request that tick() carries out.
 // - tick() reports events by counting them; the main loop compares with what it has seen.
+// - HOMING: tick() steps one HomeMove at a time and reports how it ended in its `result`;
+//   the main loop (Protocol::pollHoming) starts the next move or ends homing.
 class Motion {
  public:
   // ----- interrupt side -----
@@ -272,12 +359,36 @@ class Motion {
   // How many times `event` has happened since boot.
   uint32_t eventCount(Event event) const { return events_[event]; }
 
+  // ----- homing (main loop side) -----
+  void beginHoming();                  // IDLE -> HOMING, no move yet
+  void endHoming(State next);          // HOMING -> IDLE or FAULT, once no move is going
+  // Moves `joint` `steps` steps in `dir`, ramped at `accel`; toTarget false = the search.
+  // Only while HOMING with no move going.
+  void startHomeMove(int joint, int8_t dir, int32_t steps, bool toTarget, uint32_t rate,
+                     uint32_t accel);
+  uint8_t homeResult() const { return home_.result; }
+  bool homeAtSpeed() const { return home_.atSpeed; }
+  int32_t homeDone() const { return home_.done; }
+  bool homeStopRequested() const { return home_.stop; }
+  void homeStall() { home_.stall = true; }  // a stall seen: stop the move at once
+  bool homeHard() const { return home_.hard; }  // the last move was ended by DIAG
+  // TMC2209 homing: from now on the interrupt ends the move when `pin` goes high.
+  void armDiag(FastPin pin) {
+    home_.diag = pin;
+    barrier();
+    home_.diagArmed = true;
+  }
+  bool diagArmed() const { return home_.diagArmed; }
+  // Declares one joint's position. While HOMING with no move going.
+  void setJointPosition(int joint, int32_t steps) { position_[joint] = steps; }
+
  private:
   static const uint8_t kNoStop = 0xFF;
 
   bool loadNext();
   void runTick();
   void rampTick();
+  void homeTick();
   void startRamp(Event event);
   void finish(Event event);
 
@@ -310,6 +421,8 @@ class Motion {
   uint64_t rampRate_[kJointCount] = {};
   uint64_t rampDecrement_[kJointCount] = {};
   uint64_t rampPhase_[kJointCount] = {};
+
+  HomeMove home_;
 };
 
 // The serial protocol, v3: docs/control_system_decisions.md, section 4, plus DRIVER/COMMIT
@@ -337,6 +450,11 @@ class Protocol {
   void cmdEnable(const char* seq, int argc, char** argv);
   void cmdDisable(const char* seq, int argc, char** argv);
   void cmdHome(const char* seq, int argc, char** argv);
+  void cmdHomecfg(const char* seq, int argc, char** argv);
+  void cmdHomesg(const char* seq, int argc, char** argv);
+#if BENCH_TESTS
+  void cmdSgscan(const char* seq, int argc, char** argv);
+#endif
   void cmdSetpos(const char* seq, int argc, char** argv);
   void cmdSeg(const char* seq, int argc, char** argv);
   void cmdGo(const char* seq, int argc, char** argv);
@@ -358,12 +476,62 @@ class Protocol {
   bool hasLimits() const;
   State visibleState() const;
 
+  // Homing (D-38, D-36).
+  enum class HomeStep : uint8_t { kNone, kClear, kFast, kRetreat, kTouch, kBackoff, kScan };
+  bool checkSg(const char* seq, int joint, int32_t sgt, int32_t current);
+  bool checkHomeDrivers(const char* seq, int joint);
+  void beginHome(int joint);
+  void pollHoming();
+  void startHomeStep(HomeStep step);
+  void startApproach(int8_t dir, int32_t steps, bool toTarget, uint32_t rate);
+  void watchStall();
+  bool readSg(size_t d, int* sg, bool* hard);
+  bool settleTouches();
+  void markFound();
+  void traceTouch();
+  void finishHoming(uint8_t result);
+  void finishScan(bool stalled);
+  void stallSettings(bool on);
+
+  // A joint's position is known once it is homed (HOME) or declared (SETPOS). `homed` = all
+  // known. `found_`: the joints whose position came from HOME, since it was last lost.
+  static const uint32_t kAllJoints = (1U << kJointCount) - 1;
+  bool homed() const { return known_ == kAllJoints; }
+  void forgetPositions() { known_ = found_ = 0; }
+
   DriverConfig pending_[kMaxDrivers] = {};  // DRIVER rows since the last HELLO or COMMIT
   size_t pendingCount_ = 0;
   bool limitsSet_[kJointCount] = {};
   JointLimits limits_[kJointCount] = {};
-  bool homed_ = false;
+  HomeConfig homeConfig_[kJointCount] = {};  // HOMECFG since the last HELLO
+  uint32_t known_ = 0;
+  uint32_t found_ = 0;
   bool enabled_ = false;
+  // The homing in progress (or SGSCAN).
+  HomeStep homeStep_ = HomeStep::kNone;
+  int homeJoint_ = 0;
+  HomeConfig home_ = {};  // a copy: a HELLO meanwhile clears homeConfig_
+  size_t sgDrivers_[kMaxDrivers] = {};
+  size_t sgDriverCount_ = 0;
+  DriverType sgType_ = DriverType::TMC5160;
+  SgTrack track_[kMaxDrivers] = {};
+  bool trace_ = false;     // `! SG` per reading, `! TOUCH` per stall
+  bool scanStop_ = false;  // SGSCAN: end on the backstop
+  uint8_t pass_ = 0;       // 0 = the first search (or a scan), 1.. = the touches
+  uint8_t touchDone_ = 0;
+  int32_t touchPos_[kMaxTouches] = {};
+  int32_t median_ = 0;
+  int32_t spread_ = 0;
+  uint8_t hardCount_ = 0;  // stalls caught by the backstop rather than the drop
+  const char* failReason_ = nullptr;
+  int32_t searched_ = 0;   // steps the first search took
+  float lastBase_ = -1;    // the last learned baseline and noise (first driver), for reports
+  float lastNoise_ = -1;
+  bool atSpeedSeen_ = false;
+  bool backstopTrip_ = false;  // this approach was ended by the TMC5160 backstop
+  uint32_t atSpeedMs_ = 0;
+  int32_t lastSampleDone_ = 0;
+  uint32_t lastSampleMs_ = 0;
   int32_t lastTarget_[kJointCount] = {};  // end of the last queued segment
   uint32_t usRemainder_ = 0;              // segment time not yet turned into ticks
   uint32_t lastRxMs_ = 0;
@@ -397,7 +565,7 @@ extern "C" void SystemClock_Config(void);
 // Writes formatted text to the USB serial port.
 void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void say(const char* format, ...) {
-  char buffer[256];
+  char buffer[320];
   va_list args;
   va_start(args, format);
   int n = vsnprintf(buffer, sizeof(buffer), format, args);
@@ -715,6 +883,8 @@ void Motion::tick() {
     stopRequest_ = kNoStop;
     if (state_ == State::kRunning) {
       startRamp(static_cast<Event>(stop));
+    } else if (state_ == State::kHoming) {
+      home_.stop = true;  // homeTick() slows down; the main loop reports STOPPED
     } else if (state_ != State::kStopping) {
       // Finished on its own in the same moment; still answer the STOP.
       events_[stop] = events_[stop] + 1;
@@ -724,6 +894,109 @@ void Motion::tick() {
     runTick();
   } else if (state_ == State::kStopping) {
     rampTick();
+  } else if (state_ == State::kHoming) {
+    homeTick();
+  }
+}
+
+void Motion::beginHoming() {
+  home_.result = kHomeArrived;  // no move going
+  home_.stop = false;
+  stopRequest_ = kNoStop;
+  state_ = State::kHoming;
+}
+
+void Motion::endHoming(State next) {
+  forgetDirections();  // homing drove the DIR pins itself
+  state_ = next;
+}
+
+void Motion::startHomeMove(int joint, int8_t dir, int32_t steps, bool toTarget, uint32_t rate,
+                           uint32_t accel) {
+  HomeMove& m = home_;
+  m.joint = joint;
+  m.dir = dir;
+  m.toTarget = toTarget;
+  m.total = steps;
+  m.target = static_cast<uint64_t>(rate) * kOneStep / kTickHz;
+  m.accel = static_cast<uint64_t>(accel) * kOneStep / kTickHz / kTickHz;
+  if (m.accel == 0) {
+    m.accel = 1;
+  }
+  m.done = 0;
+  m.atSpeed = false;
+  m.stall = false;
+  m.diagArmed = false;
+  m.hard = false;
+  m.rate = 0;
+  m.phase = 0;
+  m.rampSteps = 0;
+  m.slowing = false;
+  m.slowResult = kHomeStopped;
+  setDirection(joint, dir > 0);  // the first step is several ticks away: setup time enough
+  barrier();
+  m.result = kHomeMoving;
+}
+
+// One tick of the homing move: speed up to `target`, then
+//   - toTarget: slow down for the last `rampSteps` steps and stop exactly at `total`;
+//   - search: stop at once on a stall (the main loop's StallGuard watch, or the TMC2209's
+//     DIAG pin once armed), or slow down to a stop after `total` steps (not found).
+// STOP slows either to a stop. Soft limits don't apply: the stop is past them.
+void Motion::homeTick() {
+  HomeMove& m = home_;
+  if (m.result != kHomeMoving) {
+    return;
+  }
+  if (m.stall) {
+    m.result = kHomeStalled;
+    return;
+  }
+  if (m.diagArmed && (m.diag.port->IDR & m.diag.bit)) {  // TMC2209 DIAG: a stall
+    m.hard = true;
+    m.result = kHomeStalled;
+    return;
+  }
+  if (m.stop && !m.slowing) {
+    m.slowing = true;
+    m.slowResult = kHomeStopped;
+  }
+  bool speedingUp = false;
+  if (m.slowing) {
+    if (m.rate <= m.accel) {
+      m.rate = 0;
+      m.result = m.slowResult;
+      return;
+    }
+    m.rate -= m.accel;
+  } else if (m.toTarget && m.total - m.done <= m.rampSteps) {
+    m.rate = m.rate > m.accel + kHomeMinRate ? m.rate - m.accel : kHomeMinRate;
+  } else if (m.rate < m.target) {
+    m.rate = m.target - m.rate > m.accel ? m.rate + m.accel : m.target;
+    speedingUp = true;
+    if (m.rate == m.target) {
+      m.atSpeed = true;
+    }
+  }
+  m.phase += m.rate;
+  if (m.phase < kOneStep) {
+    return;
+  }
+  m.phase -= kOneStep;
+  stepPulse(1U << m.joint);
+  position_[m.joint] = position_[m.joint] + m.dir;
+  m.done = m.done + 1;
+  if (speedingUp) {
+    ++m.rampSteps;
+  }
+  if (m.done >= m.total) {
+    if (m.toTarget) {
+      m.rate = 0;
+      m.result = kHomeArrived;
+    } else if (!m.slowing) {
+      m.slowing = true;
+      m.slowResult = kHomeNotFound;
+    }
   }
 }
 
@@ -959,7 +1232,11 @@ const Protocol::Command Protocol::kCommands[] = {
     {"END", &Protocol::cmdEnd},       {"STOP", &Protocol::cmdStop},
     {"STATUS", &Protocol::cmdStatus}, {"CLEAR", &Protocol::cmdClear},
     {"PING", &Protocol::cmdPing},     {"DRIVER", &Protocol::cmdDriver},
-    {"COMMIT", &Protocol::cmdCommit},
+    {"COMMIT", &Protocol::cmdCommit}, {"HOMECFG", &Protocol::cmdHomecfg},
+    {"HOMESG", &Protocol::cmdHomesg},
+#if BENCH_TESTS
+    {"SGSCAN", &Protocol::cmdSgscan},
+#endif
 };
 
 void Protocol::handleLine(char* line, uint32_t nowMs) {
@@ -1004,7 +1281,7 @@ void Protocol::handleLine(char* line, uint32_t nowMs) {
     if (r != BringUpResult::kUnknown) {
       motion.forgetDirections();
       if (r == BringUpResult::kDoneMoved) {
-        homed_ = false;
+        forgetPositions();
       }
       return;
     }
@@ -1013,6 +1290,7 @@ void Protocol::handleLine(char* line, uint32_t nowMs) {
 }
 
 void Protocol::poll(uint32_t nowMs) {
+  pollHoming();  // no watchdog while homing: every move of it has an end of its own
   if (motion.state() == State::kRunning && !motion.stopPending() &&
       nowMs - lastRxMs_ > kWatchdogMs) {
     motion.requestStop(kEventWatchdog);
@@ -1077,7 +1355,7 @@ bool Protocol::hasLimits() const {
 bool Protocol::needReady(const char* seq) {
   if (!hasLimits()) {
     err(seq, "NO_LIMITS", "send LIMITS for every joint first");
-  } else if (!homed_) {
+  } else if (!homed()) {
     err(seq, "NOT_HOMED", "home first");
   } else if (!enabled_) {
     err(seq, "DISABLED", "drivers are off");
@@ -1091,18 +1369,24 @@ bool Protocol::needReady(const char* seq) {
 
 void Protocol::cmdHello(const char* seq, int, char**) {
   // A new session: stop whatever the last one left running, and forget its limits.
-  if (motion.state() == State::kRunning || motion.state() == State::kIdle) {
+  State s = motion.state();
+  if (s == State::kRunning || s == State::kIdle || s == State::kHoming) {
     motion.requestStop(kEventStopped);
   }
   for (bool& set : limitsSet_) {
     set = false;
   }
+  for (HomeConfig& h : homeConfig_) {
+    h.set = h.sgSet = false;
+  }
   pendingCount_ = 0;  // an uncommitted table; a committed one stays
   // The board's caps, so the PC doesn't keep its own copy of them.
-  char extra[200];
+  // homing=stall: HOMECFG/HOME with StallGuard (D-38).
+  char extra[240];
   int n = snprintf(extra, sizeof(extra),
                    "proto=%d fw=%s queue=%lu max_rate=%lu max_spin_rate=%ld watchdog_ms=%lu "
-                   "min_seg_us=%lu max_seg_us=%lu min_stall_ma=%ld configured=%d joints=",
+                   "min_seg_us=%lu max_seg_us=%lu min_stall_ma=%ld configured=%d homing=stall "
+                   "joints=",
                    kProtocolVersion, kFirmwareVersion, static_cast<unsigned long>(kQueueSize),
                    static_cast<unsigned long>(kMaxRate), kMaxSpinRate,
                    static_cast<unsigned long>(kWatchdogMs),
@@ -1325,7 +1609,7 @@ void Protocol::cmdDisable(const char* seq, int argc, char** argv) {
 #endif
   setDriversEnabled(false);
   enabled_ = false;
-  homed_ = false;  // unpowered motors can be moved, and Z falls (D-31)
+  forgetPositions();  // unpowered motors can be moved, and Z falls (D-31)
   ok(seq);
 }
 
@@ -1351,11 +1635,640 @@ void Protocol::switchJoints(const char* seq, int argc, char** argv, bool on) {
 }
 #endif
 
-void Protocol::cmdHome(const char* seq, int, char**) {
-  if (!needConfigured(seq)) {
+// ----- homing (D-38, D-36) -----
+
+// Every driver index of a joint, in table order. Returns how many.
+size_t jointDrivers(int joint, size_t* out) {
+  size_t n = 0;
+  for (size_t d = 0; d < driverCount; ++d) {
+    if (driverTable[d].joint == joint) {
+      out[n++] = d;
+    }
+  }
+  return n;
+}
+
+// The joint's driver type if every driver of it has that type and stall homing can use it:
+// any number of TMC5160s (StallGuard2 over SPI), or one TMC2209 (StallGuard4 over UART, plus
+// its DIAG pin on the joint's STOP_n). False otherwise.
+bool homingDriverType(int joint, DriverType* type) {
+  size_t drivers[kMaxDrivers];
+  size_t count = jointDrivers(joint, drivers);
+  *type = driverTable[drivers[0]].type;
+  for (size_t i = 1; i < count; ++i) {
+    if (driverTable[drivers[i]].type != *type) {
+      return false;
+    }
+  }
+  return *type == DriverType::TMC5160 || count == 1;
+}
+
+// HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff> <clearance>
+//         <retouch>
+// The moves of a joint's homing, in steps. Forgotten at HELLO, like LIMITS.
+void Protocol::cmdHomecfg(const char* seq, int argc, char** argv) {
+  if (!needConfigured(seq) || !needState(seq, true, false, true)) {
     return;
   }
-  err(seq, "NOT_IMPLEMENTED", "homing is build step 5; use SETPOS for bench tests");
+  int joint = argc == 10 ? parseJoint(argv[0]) : -1;
+  int32_t v[9];
+  if (joint < 0 || !parseInts(argv + 1, 9, v)) {
+    err(seq, "BAD_ARGS",
+        "HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff> "
+        "<clearance> <retouch>");
+    return;
+  }
+  int32_t dir = v[0], rate = v[1], fastRate = v[2], accel = v[3], search = v[4];
+  int32_t backoff = v[6], clearance = v[7], retouch = v[8];
+  DriverType type;
+  if (!homingDriverType(joint, &type)) {
+    err(seq, "BAD_ARGS", "stall homing needs TMC5160 drivers or one TMC2209");
+    return;
+  }
+  if ((dir != 1 && dir != -1) || rate <= 0 || rate > kMaxSpinRate || fastRate <= 0 ||
+      fastRate > kMaxSpinRate || accel <= 0 || static_cast<uint32_t>(accel) > kMaxHomeAccel ||
+      search <= 0 || backoff < 0 || clearance < 0 || retouch < 0) {
+    char message[100];
+    snprintf(message, sizeof(message),
+             "dir +-1, rates 1..%ld, accel 1..%lu, search > 0, backoff/clearance/retouch >= 0",
+             kMaxSpinRate, static_cast<unsigned long>(kMaxHomeAccel));
+    err(seq, "BAD_ARGS", message);
+    return;
+  }
+  HomeConfig& h = homeConfig_[joint];
+  h.dir = static_cast<int8_t>(dir);
+  h.rate = static_cast<uint32_t>(rate);
+  h.fastRate = static_cast<uint32_t>(fastRate);
+  h.accel = static_cast<uint32_t>(accel);
+  h.search = search;
+  h.stopPos = v[5];
+  h.backoff = backoff;
+  h.clearance = clearance;
+  h.retouch = retouch;
+  h.set = true;
+  ok(seq);
+}
+
+// Checks a StallGuard setting and current for the joint's driver type. False with a reply.
+bool Protocol::checkSg(const char* seq, int joint, int32_t sgt, int32_t current) {
+  DriverType type;
+  if (!homingDriverType(joint, &type)) {
+    err(seq, "BAD_ARGS", "stall homing needs TMC5160 drivers or one TMC2209");
+    return false;
+  }
+  char message[64];
+  bool is5160 = type == DriverType::TMC5160;
+  if (is5160 ? (sgt < -64 || sgt > 63) : (sgt < 0 || sgt > 255)) {
+    err(seq, "BAD_ARGS", is5160 ? "sgt -64..63 (TMC5160 SGT)" : "sgt 0..255 (TMC2209 SGTHRS)");
+    return false;
+  }
+  size_t drivers[kMaxDrivers];
+  jointDrivers(joint, drivers);
+  uint16_t run = driverTable[drivers[0]].run_current_ma;
+  if (current < kMinCurrent || current > run) {
+    snprintf(message, sizeof(message), "current %u..%u mA (up to the run current)",
+             static_cast<unsigned>(kMinCurrent), static_cast<unsigned>(run));
+    err(seq, "BAD_ARGS", message);
+    return false;
+  }
+  return true;
+}
+
+// HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches>
+//        <max_spread>
+// The StallGuard side of a joint's homing. Forgotten at HELLO.
+void Protocol::cmdHomesg(const char* seq, int argc, char** argv) {
+  if (!needConfigured(seq) || !needState(seq, true, false, true)) {
+    return;
+  }
+  int joint = argc == 9 ? parseJoint(argv[0]) : -1;
+  int32_t v[8];
+  if (joint < 0 || !parseInts(argv + 1, 8, v)) {
+    err(seq, "BAD_ARGS",
+        "HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches> "
+        "<max_spread>");
+    return;
+  }
+  if (!checkSg(seq, joint, v[0], v[1])) {
+    return;
+  }
+  int32_t drop = v[2], filter = v[3], confirm = v[4], learn = v[5], touches = v[6];
+  if (drop < 0 || drop > 90 || filter < 1 || filter > kMaxFilter || confirm < 1 ||
+      confirm > 8 || learn < 1 || learn > kMaxLearn || touches < 0 || touches > kMaxTouches ||
+      v[7] < 0) {
+    char message[96];
+    snprintf(message, sizeof(message),
+             "drop_pct 0..90, filter 1..%u, confirm 1..8, learn 1..%u, touches 0..%u, "
+             "max_spread >= 0", kMaxFilter, kMaxLearn, kMaxTouches);
+    err(seq, "BAD_ARGS", message);
+    return;
+  }
+  HomeConfig& h = homeConfig_[joint];
+  h.sgt = static_cast<int16_t>(v[0]);
+  h.current = static_cast<uint16_t>(v[1]);
+  h.dropPct = static_cast<uint8_t>(drop);
+  h.filter = static_cast<uint8_t>(filter);
+  h.confirm = static_cast<uint8_t>(confirm);
+  h.learn = static_cast<uint8_t>(learn);
+  h.touches = static_cast<uint8_t>(touches);
+  h.maxSpread = v[7];
+  h.sgSet = true;
+  ok(seq);
+}
+
+// Every driver of the joint is powered and answers. False with a reply.
+bool Protocol::checkHomeDrivers(const char* seq, int joint) {
+  size_t drivers[kMaxDrivers];
+  size_t count = jointDrivers(joint, drivers);
+  char message[64];
+  for (size_t i = 0; i < count; ++i) {
+    size_t d = drivers[i];
+    if (!driverEnabled[d]) {
+      snprintf(message, sizeof(message), "%s is off", driverTable[d].name);
+      err(seq, "DISABLED", message);
+      return false;
+    }
+    bool answered;
+    if (driverTable[d].type == DriverType::TMC5160) {
+      answered = spiDrivers[d]->version() == kVersion5160;
+    } else {
+      uartPorts[d]->listen();
+      answered = uartDrivers[d]->version() == kVersion2209;
+    }
+    if (!answered) {
+      snprintf(message, sizeof(message), "%s did not answer (motor power? run DRIVERS)",
+               driverTable[d].name);
+      err(seq, "NO_ANSWER", message);
+      return false;
+    }
+  }
+  return true;
+}
+
+// Sets up the homing of `joint` with home_ filled in: drivers, DIAG pin, state HOMING.
+void Protocol::beginHome(int joint) {
+  homeJoint_ = joint;
+  sgDriverCount_ = jointDrivers(joint, sgDrivers_);
+  homingDriverType(joint, &sgType_);
+  touchDone_ = 0;
+  hardCount_ = 0;
+  failReason_ = nullptr;
+  searched_ = 0;
+  lastBase_ = lastNoise_ = -1;
+  stallSettings(true);
+  motion.beginHoming();
+}
+
+// HOME <joint> [TRACE]: find one joint's hard stop by StallGuard. Replies at once, then
+//   1. (clearance > 0) moves `clearance` away from the stop, in case it starts against it;
+//   2. searches toward the stop at fast_rate, at most `search`, until a stall: position =
+//      stop_pos (roughly);
+//   3. `touches` times: backs off `retouch`, approaches at `rate` until a stall, and notes
+//      where; the median of the touches is stop_pos;
+//   4. backs off `backoff`.
+// A stall: the averaged StallGuard reading `drop_pct` under the baseline learned at the start
+// of that approach (D-38), or the backstop (TMC5160: its stall flag or a 0 reading;
+// TMC2209: DIAG). Finishes with `! HOMED ...`, `! STOPPED` (STOP), or
+// `! FAULT code=HOME_FAILED joint=.. reason=no_stall|spread|low_baseline|no_answer|diag_high`
+// (FAULT forgets every position). The other joints keep theirs: homed=1 once every joint is
+// known (HOME or SETPOS). TRACE: a `! SG` event per reading and a `! TOUCH` per stall.
+void Protocol::cmdHome(const char* seq, int argc, char** argv) {
+  if (!needConfigured(seq) || !needState(seq, true, false, false)) {
+    return;
+  }
+  int joint = (argc == 1 || argc == 2) ? parseJoint(argv[0]) : -1;
+  bool trace = argc == 2 && strcmp(argv[1], "TRACE") == 0;
+  if (joint < 0 || (argc == 2 && !trace)) {
+    err(seq, "BAD_ARGS", "HOME <joint> [TRACE]");
+    return;
+  }
+  if (!hasLimits()) {
+    err(seq, "NO_LIMITS", "send LIMITS for every joint first");
+    return;
+  }
+  char message[64];
+  if (!homeConfig_[joint].set || !homeConfig_[joint].sgSet) {
+    snprintf(message, sizeof(message), "%s needs HOMECFG and HOMESG", kJointNames[joint]);
+    err(seq, "BAD_STATE", message);
+    return;
+  }
+  if (homeConfig_[joint].touches > 0 && homeConfig_[joint].retouch <= 0) {
+    err(seq, "BAD_STATE", "touches need retouch > 0");
+    return;
+  }
+  if (!checkHomeDrivers(seq, joint)) {
+    return;
+  }
+  home_ = homeConfig_[joint];  // a copy: a HELLO meanwhile clears homeConfig_
+  trace_ = trace;
+  beginHome(joint);
+  ok(seq);
+  startHomeStep(home_.clearance > 0 ? HomeStep::kClear : HomeStep::kFast);
+}
+
+#if BENCH_TESTS
+// SGSCAN <joint> <steps> <rate> <accel> <current_ma> <sgt> <stop 0|1>   (bench build)
+// For tuning (arm_bench's homing tab): one ramped move of `steps` (signed) at `rate` with the
+// homing current and `sgt`, sending `! SG` events for every reading. stop 1: ends early on
+// the backstop (TMC5160 stall flag or 0, TMC2209 DIAG), for finding a stop; the joint's
+// position is then forgotten. Soft limits don't apply. Finishes with
+// `! SCANNED joint=.. pos=.. moved=.. hard=0|1`.
+void Protocol::cmdSgscan(const char* seq, int argc, char** argv) {
+  if (!needConfigured(seq) || !needState(seq, true, false, false)) {
+    return;
+  }
+  int joint = argc == 7 ? parseJoint(argv[0]) : -1;
+  int32_t v[6];
+  if (joint < 0 || !parseInts(argv + 1, 6, v)) {
+    err(seq, "BAD_ARGS", "SGSCAN <joint> <steps> <rate> <accel> <current_ma> <sgt> <stop 0|1>");
+    return;
+  }
+  if (v[0] == 0 || v[1] <= 0 || v[1] > kMaxSpinRate || v[2] <= 0 ||
+      static_cast<uint32_t>(v[2]) > kMaxHomeAccel || (v[5] != 0 && v[5] != 1)) {
+    err(seq, "BAD_ARGS", "steps != 0, rate 1..20000, accel 1..1000000, stop 0 or 1");
+    return;
+  }
+  if (!checkSg(seq, joint, v[4], v[3]) || !checkHomeDrivers(seq, joint)) {
+    return;
+  }
+  home_ = {};
+  home_.dir = v[0] > 0 ? 1 : -1;
+  home_.rate = home_.fastRate = static_cast<uint32_t>(v[1]);
+  home_.accel = static_cast<uint32_t>(v[2]);
+  home_.current = static_cast<uint16_t>(v[3]);
+  home_.sgt = static_cast<int16_t>(v[4]);
+  scanStop_ = v[5] == 1;
+  trace_ = true;
+  beginHome(joint);
+  ok(seq);
+  homeStep_ = HomeStep::kScan;
+  startApproach(home_.dir, v[0] > 0 ? v[0] : -v[0], true, home_.rate);
+}
+#endif
+
+// Homing current and StallGuard on for the joint being homed (on), or back to normal (off).
+void Protocol::stallSettings(bool on) {
+  for (size_t i = 0; i < sgDriverCount_; ++i) {
+    size_t d = sgDrivers_[i];
+    uint16_t current = on ? home_.current : driverTable[d].run_current_ma;
+    if (driverTable[d].type == DriverType::TMC5160) {
+      TMC5160Stepper& drv = *spiDrivers[d];
+      drv.rms_current(current);
+      drv.sfilt(false);  // a fresh reading every full step
+      drv.sgt(on ? static_cast<int8_t>(home_.sgt) : 0);
+      drv.TCOOLTHRS(on ? 0xFFFFF : 0);  // stall flag at every speed (TSTEP <= TCOOLTHRS)
+    } else {
+      uartPorts[d]->listen();
+      TMC2209Stepper& drv = *uartDrivers[d];
+      drv.rms_current(current);
+      drv.SGTHRS(on ? static_cast<uint8_t>(home_.sgt) : 0);
+      drv.TCOOLTHRS(on ? 0xFFFFF : 0);  // StallGuard4 and DIAG at every speed
+    }
+  }
+}
+
+// Starts one move of the sequence with StallGuard watching. toTarget: a fixed move (the scan);
+// otherwise a search of at most `steps`.
+void Protocol::startApproach(int8_t dir, int32_t steps, bool toTarget, uint32_t rate) {
+  for (size_t i = 0; i < sgDriverCount_; ++i) {
+    track_[i] = {};
+  }
+  atSpeedSeen_ = false;
+  backstopTrip_ = false;
+  lastSampleDone_ = INT32_MIN / 2;
+  motion.startHomeMove(homeJoint_, dir, steps, toTarget, rate, home_.accel);
+}
+
+void Protocol::startHomeStep(HomeStep step) {
+  if (motion.homeStopRequested()) {  // a STOP between two moves
+    finishHoming(kHomeStopped);
+    return;
+  }
+  homeStep_ = step;
+  const HomeConfig& h = home_;
+  switch (step) {
+    case HomeStep::kClear:
+      motion.startHomeMove(homeJoint_, -h.dir, h.clearance, true, h.fastRate, h.accel);
+      break;
+    case HomeStep::kFast:
+      pass_ = 0;
+      startApproach(h.dir, h.search, false, h.fastRate);
+      break;
+    case HomeStep::kRetreat:
+      motion.startHomeMove(homeJoint_, -h.dir, h.retouch, true, h.fastRate, h.accel);
+      break;
+    case HomeStep::kTouch:
+      pass_ = touchDone_ + 1;
+      startApproach(h.dir, 2 * h.retouch, false, h.rate);
+      break;
+    case HomeStep::kBackoff:
+      if (h.backoff > 0) {
+        motion.startHomeMove(homeJoint_, -h.dir, h.backoff, true, h.rate, h.accel);
+      } else {
+        finishHoming(kHomeArrived);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+// After the last touch: the median touch is the stop. False (and a fault) if they spread.
+bool Protocol::settleTouches() {
+  int32_t sorted[kMaxTouches];
+  for (uint8_t i = 0; i < touchDone_; ++i) {
+    int32_t v = touchPos_[i];
+    uint8_t k = i;
+    for (; k > 0 && sorted[k - 1] > v; --k) {
+      sorted[k] = sorted[k - 1];
+    }
+    sorted[k] = v;
+  }
+  median_ = sorted[touchDone_ / 2];
+  spread_ = sorted[touchDone_ - 1] - sorted[0];
+  // The counter now reads the last touch; shift it so the median touch is stop_pos.
+  int32_t now = motion.position(homeJoint_);
+  motion.setJointPosition(homeJoint_, now + home_.stopPos - median_);
+  if (home_.maxSpread > 0 && spread_ > home_.maxSpread) {
+    failReason_ = "spread";
+    return false;
+  }
+  return true;
+}
+
+void Protocol::markFound() {
+  found_ |= 1U << homeJoint_;
+  known_ |= 1U << homeJoint_;
+}
+
+// Main loop: follow the homing sequence (cmdHome) from move to move.
+void Protocol::pollHoming() {
+  if (motion.state() != State::kHoming || homeStep_ == HomeStep::kNone) {
+    return;
+  }
+  uint8_t result = motion.homeResult();
+  if (result == kHomeMoving) {
+    if (homeStep_ == HomeStep::kFast || homeStep_ == HomeStep::kTouch ||
+        homeStep_ == HomeStep::kScan) {
+      watchStall();
+    }
+    return;
+  }
+  bool stalled = result == kHomeStalled;
+  if (stalled && (motion.homeHard() || backstopTrip_)) {
+    ++hardCount_;
+  }
+  switch (homeStep_) {
+    case HomeStep::kClear:
+    case HomeStep::kRetreat:
+      if (result == kHomeArrived) {
+        startHomeStep(homeStep_ == HomeStep::kClear ? HomeStep::kFast : HomeStep::kTouch);
+      } else {
+        finishHoming(result);
+      }
+      break;
+    case HomeStep::kFast:
+      searched_ = motion.homeDone();
+      if (!stalled) {
+        finishHoming(result);
+      } else {
+        traceTouch();
+        motion.setJointPosition(homeJoint_, home_.stopPos);  // roughly; the touches refine it
+        if (home_.touches == 0) {
+          median_ = home_.stopPos;
+          spread_ = 0;
+          markFound();
+          startHomeStep(HomeStep::kBackoff);
+        } else {
+          startHomeStep(HomeStep::kRetreat);
+        }
+      }
+      break;
+    case HomeStep::kTouch:
+      if (!stalled) {
+        finishHoming(result);
+        break;
+      }
+      traceTouch();
+      touchPos_[touchDone_++] = motion.position(homeJoint_);
+      if (touchDone_ < home_.touches) {
+        startHomeStep(HomeStep::kRetreat);
+      } else if (settleTouches()) {
+        markFound();
+        startHomeStep(HomeStep::kBackoff);
+      } else {
+        finishHoming(kHomeNotFound);
+      }
+      break;
+    case HomeStep::kBackoff:
+      finishHoming(result);  // stopped while backing off: the position is still known
+      break;
+    case HomeStep::kScan:
+      finishScan(stalled);
+      break;
+    case HomeStep::kNone:
+      break;
+  }
+}
+
+void Protocol::traceTouch() {
+  if (trace_) {
+    say("! TOUCH pass=%u pos=%ld how=%s\n", pass_,
+        static_cast<long>(motion.position(homeJoint_)),
+        motion.homeHard() || backstopTrip_ ? "hard" : "drop");
+  }
+}
+
+// One StallGuard reading of driver d. False if the driver didn't answer. `hard`: the
+// TMC5160's own stall flag, or a 0 reading.
+bool Protocol::readSg(size_t d, int* sg, bool* hard) {
+  *hard = false;
+  if (driverTable[d].type == DriverType::TMC5160) {
+    uint32_t status = spiDrivers[d]->DRV_STATUS();
+    if (status == 0 || status == 0xFFFFFFFF) {  // nothing on the bus
+      return false;
+    }
+    *sg = static_cast<int>(status & 0x3FF);       // SG_RESULT
+    *hard = ((status >> 24) & 1) || *sg == 0;     // stallGuard flag
+    return true;
+  }
+  uartPorts[d]->listen();
+  TMC2209Stepper& drv = *uartDrivers[d];
+  drv.CRCerror = false;
+  *sg = drv.SG_RESULT();
+  return !drv.CRCerror;
+}
+
+// Main loop, while an approach runs at speed: read StallGuard on every driver of the joint
+// once per full step (both Z drivers: a stall on either stops Z), learn the baseline, then
+// watch for the drop.
+void Protocol::watchStall() {
+  if (!motion.homeAtSpeed() || failReason_) {
+    return;  // StallGuard reads low while speeding up
+  }
+  uint32_t nowMs = millis();
+  if (!atSpeedSeen_) {
+    atSpeedSeen_ = true;
+    atSpeedMs_ = nowMs;
+  }
+  if (nowMs - atSpeedMs_ < kHomeSettleMs) {
+    return;
+  }
+  bool scan = homeStep_ == HomeStep::kScan;
+  bool backstop = !scan || scanStop_;
+  if (sgType_ == DriverType::TMC2209 && backstop && home_.sgt > 0 && !motion.diagArmed()) {
+    FastPin diag = fastPin(kEndstopPins[jointEndstop(static_cast<Joint>(homeJoint_))]);
+    if (diag.port->IDR & diag.bit) {  // high before any stall: no DIAG jumper?
+      failReason_ = "diag_high";
+      motion.requestStop(kEventStopped);
+      return;
+    }
+    motion.armDiag(diag);
+  }
+  int32_t done = motion.homeDone();
+  uint16_t microsteps = driverTable[sgDrivers_[0]].microsteps;
+  if (done - lastSampleDone_ < microsteps) {
+    return;  // the drivers update StallGuard once per full step
+  }
+  if (sgType_ == DriverType::TMC2209 && nowMs - lastSampleMs_ < kUartSampleMs) {
+    return;
+  }
+  lastSampleDone_ = done;
+  lastSampleMs_ = nowMs;
+
+  int readings[kMaxDrivers] = {};
+  bool stall = false;
+  for (size_t i = 0; i < sgDriverCount_; ++i) {
+    bool hard;
+    if (!readSg(sgDrivers_[i], &readings[i], &hard)) {
+      failReason_ = "no_answer";
+      motion.requestStop(kEventStopped);
+      return;
+    }
+    if (hard && backstop) {
+      stall = true;
+      backstopTrip_ = true;
+    }
+    if (scan) {
+      continue;
+    }
+    SgTrack& t = track_[i];
+    float sg = static_cast<float>(readings[i]);
+    if (t.n < home_.learn) {
+      t.sum += sg;
+      t.sumSq += sg * sg;
+      if (++t.n == home_.learn) {
+        t.base = t.sum / t.n;
+        float var = t.sumSq / t.n - t.base * t.base;
+        t.noise = var > 0 ? sqrtf(var) : 0;
+        if (home_.dropPct && t.base < kMinBaseline) {
+          failReason_ = "low_baseline";
+        }
+        lastBase_ = t.base;
+        lastNoise_ = t.noise;
+      }
+      continue;
+    }
+    t.window[t.next] = static_cast<uint16_t>(readings[i]);
+    t.next = (t.next + 1) % home_.filter;
+    if (t.filled < home_.filter) {
+      ++t.filled;
+    }
+    float sum = 0;
+    for (uint8_t k = 0; k < t.filled; ++k) {
+      sum += t.window[k];
+    }
+    float avg = sum / t.filled;
+    float depth = t.base * home_.dropPct / 100.0f;
+    if (depth < kNoiseSigmas * t.noise) {
+      depth = kNoiseSigmas * t.noise;
+    }
+    t.thr = t.base - depth;
+    if (home_.dropPct && t.filled == home_.filter && avg < t.thr) {
+      if (++t.below >= home_.confirm) {
+        stall = true;
+      }
+    } else {
+      t.below = 0;
+      if (avg > t.base - depth / 2) {  // not dropping: follow slow drift
+        t.base += (avg - t.base) / kDriftDiv;
+      }
+    }
+  }
+  if (failReason_) {
+    motion.requestStop(kEventStopped);
+    return;
+  }
+  if (trace_) {
+    char text[40];
+    int n = snprintf(text, sizeof(text), "%d", readings[0]);
+    for (size_t i = 1; i < sgDriverCount_ && n < static_cast<int>(sizeof(text)); ++i) {
+      n += snprintf(text + n, sizeof(text) - n, ",%d", readings[i]);
+    }
+    const SgTrack& t = track_[0];
+    bool learned = !scan && t.n >= home_.learn;
+    say("! SG pass=%u pos=%ld sg=%s base=%d thr=%d\n", pass_,
+        static_cast<long>(motion.position(homeJoint_)), text,
+        learned ? static_cast<int>(t.base) : -1, learned ? static_cast<int>(t.thr) : -1);
+  }
+  if (stall) {
+    motion.homeStall();
+  }
+}
+
+void Protocol::finishHoming(uint8_t result) {
+  stallSettings(false);
+  homeStep_ = HomeStep::kNone;
+  const char* name = kJointNames[homeJoint_];
+  const char* reason = failReason_;
+  if (!reason && result == kHomeNotFound) {
+    reason = "no_stall";
+  }
+  if (reason) {
+    forgetPositions();
+    motion.endHoming(State::kFault);
+    say("! FAULT code=HOME_FAILED joint=%s reason=%s pass=%u searched=%ld spread=%ld base=%d "
+        "noise=%d\n", name, reason, pass_, static_cast<long>(searched_),
+        static_cast<long>(touchDone_ >= 2 ? spread_ : 0), static_cast<int>(lastBase_),
+        static_cast<int>(lastNoise_));
+  } else if (result == kHomeStopped) {
+    motion.endHoming(State::kIdle);
+    say("! STOPPED\n");
+  } else {
+    // Touch offsets from the median, steps.
+    char touches[64] = "-";
+    int n = 0;
+    for (uint8_t i = 0; i < touchDone_ && n < static_cast<int>(sizeof(touches)); ++i) {
+      n += snprintf(touches + n, sizeof(touches) - n, i ? ",%ld" : "%ld",
+                    static_cast<long>(touchPos_[i] - median_));
+    }
+    motion.endHoming(State::kIdle);
+    say("! HOMED joint=%s pos=%ld searched=%ld touches=%s spread=%ld hard=%u base=%d noise=%d\n",
+        name, static_cast<long>(motion.position(homeJoint_)), static_cast<long>(searched_),
+        touches, static_cast<long>(spread_), hardCount_, static_cast<int>(lastBase_),
+        static_cast<int>(lastNoise_));
+  }
+}
+
+void Protocol::finishScan(bool stalled) {
+  stallSettings(false);
+  homeStep_ = HomeStep::kNone;
+  if (stalled) {  // pushed into something: steps may have slipped
+    known_ &= ~(1U << homeJoint_);
+    found_ &= ~(1U << homeJoint_);
+  }
+  if (failReason_) {
+    known_ &= ~(1U << homeJoint_);
+    found_ &= ~(1U << homeJoint_);
+  }
+  motion.endHoming(State::kIdle);
+  if (motion.homeStopRequested() && !stalled && !failReason_) {
+    say("! STOPPED\n");
+    return;
+  }
+  say("! SCANNED joint=%s pos=%ld moved=%ld hard=%d%s%s\n", kJointNames[homeJoint_],
+      static_cast<long>(motion.position(homeJoint_)), static_cast<long>(motion.homeDone()),
+      stalled ? 1 : 0, failReason_ ? " reason=" : "", failReason_ ? failReason_ : "");
 }
 
 void Protocol::cmdSetpos(const char* seq, int argc, char** argv) {
@@ -1369,8 +2282,15 @@ void Protocol::cmdSetpos(const char* seq, int argc, char** argv) {
     err(seq, "BAD_ARGS", message);
     return;
   }
+  // A joint homed by HOME stays "found" if SETPOS leaves it where it is (arm_bridge's
+  // "Set home here" keeps the homed joints and declares the rest).
+  for (int j = 0; j < kJointCount; ++j) {
+    if (!(known_ & (1U << j)) || steps[j] != motion.position(j)) {
+      found_ &= ~(1U << j);
+    }
+  }
   motion.setPosition(steps);
-  homed_ = true;
+  known_ = kAllJoints;
   ok(seq);
 }
 
@@ -1476,9 +2396,9 @@ void Protocol::cmdStop(const char* seq, int, char**) {
 }
 
 void Protocol::cmdStatus(const char* seq, int, char**) {
-  char extra[200];
+  char extra[280];
   int n = snprintf(extra, sizeof(extra), "state=%s configured=%d homed=%d enabled=%d limits=%d pos=",
-                   stateName(visibleState()), driversConfigured, homed_, enabled_,
+                   stateName(visibleState()), driversConfigured, homed(), enabled_,
                    hasLimits());
   for (int j = 0; j < kJointCount; ++j) {
     n += snprintf(extra + n, sizeof(extra) - n, j ? ",%ld" : "%ld",
@@ -1486,6 +2406,10 @@ void Protocol::cmdStatus(const char* seq, int, char**) {
   }
   n += snprintf(extra + n, sizeof(extra) - n, " seg=%lu",
                 static_cast<unsigned long>(motion.playingSeq()));
+  for (int j = 0; j < kJointCount; ++j) {  // which joints HOME found (D-38)
+    n += snprintf(extra + n, sizeof(extra) - n, j ? ",%d" : " found=%d",
+                  (found_ >> j) & 1 ? 1 : 0);
+  }
 #if BENCH_TESTS
   for (int j = 0; j < kJointCount; ++j) {  // which joints are powered (switchJoints)
     n += snprintf(extra + n, sizeof(extra) - n, j ? ",%d" : " power=%d", jointPowered(j));
@@ -1510,8 +2434,13 @@ void Protocol::cmdPing(const char* seq, int, char**) { ok(seq); }
 
 const char* const kHelp =
     "Protocol v3 commands (docs/control_system_decisions.md, section 4):\n"
-    "  HELLO, LIMITS <joint> <min> <max> <max_rate>, ENABLE, DISABLE, HOME,\n"
+    "  HELLO, LIMITS <joint> <min> <max> <max_rate>, ENABLE, DISABLE, HOME <joint>,\n"
     "  SETPOS <6 steps>, SEG <dur_us> <6 steps>, GO, END, STOP, STATUS, CLEAR, PING\n"
+    "  HOME <joint> [TRACE]          stall homing (D-38); TRACE: ! SG per reading\n"
+    "  HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff>\n"
+    "          <clearance> <retouch>           homing moves, steps (from arm.yaml)\n"
+    "  HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches>\n"
+    "         <max_spread>                      homing stall detection\n"
     "Driver table (from arm_config; ros2 run arm_config arm_config_board_lines prints it):\n"
     "  DRIVER <name> <joint> <slot> <5160|2209> <invert 0|1> <current_ma> <microsteps>\n"
     "  COMMIT <count>               check and apply the DRIVER lines since HELLO. Fixed\n"
@@ -1527,6 +2456,9 @@ const char* const kHelp =
     "  ENDSTOPS                     raw endstop input levels (by STOP_n until COMMIT)\n"
 #if BENCH_TESTS
     "Bench test commands (bench build, IDLE only):\n"
+    "  SGSCAN <joint> <steps> <rate> <accel> <current_ma> <sgt> <stop 0|1>\n"
+    "                               a ramped move sending ! SG per StallGuard reading\n"
+    "                               (homing tuning); stop 1 ends on a stall\n"
     "  STALLSEEK FOCUS <steps> <rate> <sgthrs> <current_ma>\n"
     "                               turn focus at a constant rate until StallGuard trips\n"
     "                               or <steps> are done; prints SG lines while moving.\n"

@@ -74,7 +74,9 @@ def test_not_configured_until_commit():
     hello = p.parse_line(sim.handle('1 HELLO', 0)[0])
     assert hello.values['proto'] == '3' and hello.values['configured'] == '0'
     assert hello.values['joints'] == ','.join(p.JOINTS)
-    for line in ['ENABLE', 'LIMITS Z 0 10 100', 'SETPOS 0 0 0 0 0 0', 'GO', 'HOME',
+    for line in ['ENABLE', 'LIMITS Z 0 10 100', 'SETPOS 0 0 0 0 0 0', 'GO', 'HOME Z',
+                 'HOMECFG Z 1 3200 8000 40000 36000 36000 400 0 1600',
+                 'HOMESG Z 0 1600 40 3 2 16 3 40', 'SGSCAN R 100 3200 40000 1100 0 1',
                  'STALLSEEK FOCUS 100 1000 30 200']:
         assert 'NOT_CONFIGURED' in sim.handle(line, 0)[0], line
     for line in ['STATUS', 'PING', 'STOP', 'CLEAR', 'DISABLE']:
@@ -257,7 +259,7 @@ def _wait_for(link):
 def board(tmp_path):
     """The Python fake board on a pseudo-terminal. Yields its link."""
     link = str(tmp_path / 'octopus')
-    sim = BoardSim(home_time=0.2)
+    sim = BoardSim(home_speedup=20)
     threading.Thread(target=serve, args=(link, sim), daemon=True).start()
     _wait_for(link)
     yield link
@@ -282,8 +284,26 @@ def test_bridge_homes_and_runs_a_path(config, board):
     ok, message = bridge.start_run([0.0], [[0.0] * 6])
     assert not ok and 'Enable' in message
     assert bridge.enable(True)[0]
-    assert bridge.home()[0]
-    _poll_until(bridge, lambda: bridge.message == 'Homed' and bridge.board.get('homed') == '1')
+    assert bridge.homeable == ['Z', 'R', 'FOCUS']
+    assert not bridge.home('Theta')[0]             # no homing: block
+    assert bridge.home('Z')[0]
+    _poll_until(bridge, lambda: bridge.message.startswith('Z homed'))
+    assert 'Set home here' in bridge.message        # the others aren't known yet
+    assert bridge.home('R')[0]
+    _poll_until(bridge, lambda: bridge.message.startswith('R homed'))
+    assert '3 touches within' in bridge.message
+    bridge.sg_events = []
+    assert bridge.home('FOCUS', trace=True)[0]
+    _poll_until(bridge, lambda: bridge.message.startswith('Focus homed'))
+    assert any(e.name == p.SG for e in bridge.sg_events)
+    bridge.sg_events = None
+    assert bridge.board['found'] == '0,1,1,0,0,1' and bridge.board['homed'] == '0'
+    assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end)
+    assert bridge.positions[2] == pytest.approx(config.joint('R').homing.end)
+    assert bridge.assume_homed()[0] and 'kept Z, R, Focus' in bridge.message
+    _poll_until(bridge, lambda: bridge.board.get('homed') == '1')
+    assert bridge.board['found'] == '0,1,1,0,0,1'   # Z and R stayed where homing put them
+    assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end)
 
     # A slow sweep of Theta and Pitch, sampled every 20 ms like camera_path_ik.
     times = [i * 0.02 for i in range(51)]
@@ -519,3 +539,143 @@ def test_bridge_jog_starts_locked_until_the_stick_is_at_rest(config, board):
     bridge.set_jog_enabled(True)
     _poll_for(bridge, 0.3, [1, 0, 0, 0, 0, 0])    # held while Jog was switched on
     assert bridge.jog is None
+
+
+# ----- fake board: stall homing (D-38) ------------------------------------------
+
+def _homing_sim(**kw):
+    sim = _ready_sim() if not kw else None
+    if sim is None:
+        sim = BoardSim(**kw)
+        for line in ['HELLO', *_driver_table(), 'LIMITS THETA -8000 8000 4000',
+                     'LIMITS Z -24000 36000 9000', 'LIMITS R 0 31200 9000',
+                     'LIMITS YAW -2000 2000 2000', 'LIMITS PITCH -1000 1000 2000',
+                     'LIMITS FOCUS 0 13000 9000', 'ENABLE']:
+            assert ' OK ' in sim.handle(line, 0.0)[0], line
+    return sim
+
+
+def _run_sim(sim, t0, t1, step=0.01):
+    out, t = [], t0
+    while t < t1:
+        t += step
+        out += sim.update(t)
+    return out
+
+
+Z_CFG = 'HOMECFG Z 1 3200 8000 40000 36000 36000 400 0 1600'
+Z_SG = 'HOMESG Z 0 1600 40 3 2 16 3 40'
+R_CFG = 'HOMECFG R -1 3200 8000 40000 36000 0 400 2400 1600'
+R_SG = 'HOMESG R 0 1100 40 3 2 16 3 40'
+FOCUS_CFG = 'HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367'
+FOCUS_SG = 'HOMESG FOCUS 30 180 40 2 2 8 3 28'
+
+
+def _configured(sim, *lines):
+    for line in lines:
+        assert ' OK ' in sim.handle(line, 0)[0], line
+    return sim
+
+
+def _events(out, *names):
+    events = [p.parse_line(line) for line in out]
+    return [e for e in events if e.name in names] if names else events
+
+
+def test_homecfg_and_homesg_are_checked():
+    sim = _homing_sim(home_speedup=1)
+    assert 'BAD_ARGS' in sim.handle('HOMECFG Z 0 3200 8000 40000 36000 36000 400 0 1600', 0)[0]
+    assert 'BAD_ARGS' in sim.handle('HOMECFG Z 1 3200 8000 40000 36000 36000 400', 0)[0]
+    assert 'BAD_ARGS' in sim.handle('HOMESG Z 70 1600 40 3 2 16 3 40', 0)[0]     # SGT -64..63
+    assert 'BAD_ARGS' in sim.handle('HOMESG Z 0 2100 40 3 2 16 3 40', 0)[0]     # over run current
+    assert 'BAD_ARGS' in sim.handle('HOMESG Z 0 1600 40 3 2 16 6 40', 0)[0]     # touches 0..5
+    assert 'BAD_ARGS' in sim.handle('HOMESG FOCUS 300 180 40 2 2 8 3 28', 0)[0]  # SGTHRS 0..255
+    _configured(sim, Z_CFG)
+    assert 'HOMECFG and HOMESG' in sim.handle('HOME Z', 0)[0]
+    _configured(sim, Z_SG, 'HOMECFG Z 1 3200 8000 40000 36000 36000 400 0 0')
+    assert 'retouch' in sim.handle('HOME Z', 0)[0]
+    sim.handle('HELLO', 0)   # forgotten with the limits
+    assert 'NO_LIMITS' in sim.handle('HOME Z', 0)[0]
+
+
+def test_home_r_touches_three_times_and_backs_off():
+    sim = _configured(_homing_sim(home_speedup=1, seed=1), R_CFG, R_SG)
+    assert ' OK ' in sim.handle('HOME R TRACE', 0)[0]
+    assert p.parse_line(sim.handle('STATUS', 0)[0]).values['state'] == p.HOMING
+    assert 'BAD_STATE' in sim.handle('SETPOS 0 0 0 0 0 0', 0)[0]
+    out = _run_sim(sim, 0, 4.0)
+    homed = _events(out, p.HOMED)[-1].values
+    assert homed['joint'] == 'R' and homed['pos'] == '400'
+    assert len(homed['touches'].split(',')) == 3 and int(homed['spread']) <= 40
+    assert int(homed['base']) > 100
+    touches = _events(out, p.TOUCH)
+    assert [t.values['pass'] for t in touches] == ['0', '1', '2', '3']   # fast, then 3 slow
+    sg = _events(out, p.SG)
+    assert sg and {e.values['pass'] for e in sg} == {'0', '1', '2', '3'}
+    status = p.parse_line(sim.handle('STATUS', 4.0)[0]).values
+    assert status['state'] == p.IDLE and status['found'] == '0,0,1,0,0,0'
+    assert status['homed'] == '0'   # the other joints still unknown
+    assert 'NOT_HOMED' in sim.handle('1 SEG 20000 0 0 400 0 0 0', 4.0)[0]
+
+
+def test_home_z_up_and_focus_by_uart():
+    sim = _configured(_homing_sim(home_speedup=20, seed=2), Z_CFG, Z_SG, FOCUS_CFG, FOCUS_SG)
+    sim.handle('HOME Z', 0)
+    homed = _events(_run_sim(sim, 0, 3.0), p.HOMED)[-1].values
+    assert homed['pos'] == '35600'
+    assert _events(_run_sim(sim, 0, 0.1), p.HOMED) == []      # no trace, nothing more
+    sim.handle('HOME FOCUS', 0)
+    homed = _events(_run_sim(sim, 0, 3.0), p.HOMED)[-1].values
+    assert homed['joint'] == 'FOCUS' and abs(int(homed['pos']) - 28) <= 28
+    assert p.parse_line(sim.handle('STATUS', 0)[0]).values['found'] == '0,1,0,0,0,1'
+
+
+def test_home_without_a_stall_faults():
+    sim = _configured(_homing_sim(home_speedup=1),
+                      'HOMECFG Z 1 3200 3200 40000 3200 36000 400 0 1600', Z_SG)  # never gets there
+    sim.handle('HOME Z', 0)
+    event = _events(_run_sim(sim, 0, 1.2))[-1]
+    assert (event.name, event.values['code'], event.values['reason']) == (
+        p.EVENT_FAULT, p.HOME_FAILED, 'no_stall')
+    assert p.parse_line(sim.handle('STATUS', 1.2)[0]).values['state'] == p.FAULT
+
+
+def test_home_with_a_low_baseline_faults():
+    # sgt -14 puts the free-running reading near 20: the drop can't be seen.
+    sim = _configured(_homing_sim(home_speedup=1), Z_CFG, 'HOMESG Z -14 1600 40 3 2 16 3 40')
+    sim.handle('HOME Z', 0)
+    event = _events(_run_sim(sim, 0, 2.0), p.EVENT_FAULT)[-1]
+    assert event.values['reason'] == 'low_baseline'
+
+
+def test_stop_while_homing():
+    sim = _configured(_homing_sim(home_speedup=1), Z_CFG, Z_SG)
+    sim.handle('HOME Z', 0)
+    _run_sim(sim, 0, 0.5)
+    out = sim.handle('STOP', 0.5)
+    assert p.parse_line(out[-1]).name == p.STOPPED
+    status = p.parse_line(sim.handle('STATUS', 0.5)[0]).values
+    assert status['state'] == p.IDLE and status['found'] == '0,0,0,0,0,0'
+    assert 3900 < p.parse_positions(status['pos'])[1] < 4100   # 0.5 s at 8000 steps/s
+
+
+def test_setpos_keeps_a_found_joint_only_if_unchanged():
+    sim = _configured(_homing_sim(home_speedup=20), R_CFG, R_SG)
+    sim.handle('HOME R', 0)
+    _run_sim(sim, 0, 1.0)
+    sim.handle('SETPOS 0 0 400 0 0 0', 1.0)
+    assert p.parse_line(sim.handle('STATUS', 1.0)[0]).values['found'] == '0,0,1,0,0,0'
+    sim.handle('SETPOS 0 0 0 0 0 0', 1.0)
+    assert p.parse_line(sim.handle('STATUS', 1.0)[0]).values['found'] == '0,0,0,0,0,0'
+
+
+def test_sgscan_streams_readings_and_stops_at_the_stop():
+    sim = _configured(_homing_sim(home_speedup=1, seed=3), R_CFG)   # R's stop is at 0
+    assert ' OK ' in sim.handle('SGSCAN R 3200 3200 40000 1100 0 1', 0)[0]   # away: free
+    out = _run_sim(sim, 0, 1.5)
+    scanned = _events(out, p.SCANNED)[-1].values
+    assert scanned['hard'] == '0' and scanned['moved'] == '3200'
+    assert len(_events(out, p.SG)) > 150 and _events(out, p.SG)[0].values['base'] == '-1'
+    sim.handle('SGSCAN R -6400 3200 40000 1100 0 1', 1.5)                 # back into it
+    scanned = _events(_run_sim(sim, 1.5, 4.0), p.SCANNED)[-1].values
+    assert scanned['hard'] == '1' and 3100 < int(scanned['moved']) < 3600

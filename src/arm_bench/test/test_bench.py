@@ -9,7 +9,7 @@ from arm_bridge.fake_board import FAKE_LENS_SPAN, BoardSim, serve
 from arm_bridge.planner import load_config
 from arm_bridge.protocol import MIN_SEGMENT_US
 
-from arm_bench import profile, results, stall
+from arm_bench import homing_tune, profile, results, stall
 from arm_bench.bench import MAX_TEST_RATE, TEST_DONE, Bench, bench_config
 
 CONFIG = Path(__file__).resolve().parents[2] / 'arm_config' / 'config' / 'arm.yaml'
@@ -294,3 +294,80 @@ def test_bench_powers_one_joint_and_tracks_lost_positions(bench):
     assert not ok and 'unknown' in message
     assert bench.set_lower_here(theta)[0] and bench.position_known(theta)
     assert bench.jog(theta, 5.0, 90.0, 360.0)[0]
+
+
+# ----- Homing tab (homing_tune.py) ----------------------------------------------
+
+@pytest.fixture
+def homing_bench(tmp_path):
+    link = str(tmp_path / 'octopus')
+    sim = BoardSim(home_speedup=20, seed=4)
+    threading.Thread(target=serve, args=(link, sim), daemon=True).start()
+    for _ in range(300):
+        if os.path.exists(link):
+            break
+        time.sleep(0.01)
+    b = Bench(load_config(CONFIG), link, str(tmp_path / 'ranges.yaml'),
+              str(tmp_path / 'results.csv'), log=lambda m: None)
+    assert b.connect(link)
+    assert b.enable_all()[0]
+    yield b
+    b.disconnect()
+
+
+def _joint_index(bench, name):
+    return [j.name for j in bench.config.joints].index(name)
+
+
+def _finish(bench, timeout=15.0):
+    _poll_until(bench, lambda: bench.tune_run.finished and not bench.moving, timeout)
+    return bench.tune_run
+
+
+def test_home_trace_collects_passes_and_suggests(homing_bench):
+    b = homing_bench
+    r = _joint_index(b, 'R')
+    assert r in b.homing_joints()
+    ok, message = b.home_trace(r)
+    assert ok, message
+    run = _finish(b)
+    assert run.ok and run.result.name == 'HOMED'
+    assert sorted(run.passes) == [0, 1, 2, 3]                  # fast, then 3 touches
+    assert all(ps.touch is not None and ps.how == 'drop' for ps in run.passes.values())
+    curve = run.curve(1)
+    assert curve[-1][0] == 0 and curve[0][0] < 0               # lined up at the stop
+    base, noise = run.free_level()
+    assert 300 < base < 400 and noise < 30
+    joint = b.arm_config.joints[r]
+    changes, notes = homing_tune.suggest(joint, 'TMC5160', run)
+    assert notes and all(k in ('drop', 'max_spread', 'sgt') for k in changes)
+    assert all('# was' in line for line in homing_tune.yaml_lines(joint, changes))
+
+
+def test_home_trace_overrides_and_their_checks(homing_bench):
+    b = homing_bench
+    z = _joint_index(b, 'Z')
+    assert not b.home_trace(z, {'retouch': 0.001})[0]          # too short to see a stall
+    assert b.home_trace(z, {'sgt': -14})[0]                    # free reading ~20
+    run = _finish(b)
+    assert run.result.name == 'FAULT' and run.result.values['reason'] == 'low_baseline'
+    assert b.reset_homing(z)[0]
+
+
+def test_scan_and_auto_sgt(homing_bench):
+    b = homing_bench
+    z = _joint_index(b, 'Z')
+    ok, message = b.sg_scan(z, -4000)                          # down, away from the top
+    assert ok, message
+    run = _finish(b)
+    assert run.kind == 'scan' and run.ok and not run.hit
+    assert run.free_level()[0] > 300                           # going down: no lifting
+    start = b.steps[z]
+    assert b.start_auto_sgt(z, 4000)[0]
+    _poll_until(b, lambda: b.sgt_search is None, 30.0)
+    joint, sgt = b.sgt_result
+    assert joint == z and sgt is not None
+    lo, hi = homing_tune.SGT_TARGET
+    assert lo <= 230 + 15 * sgt <= hi                          # the fake's level going up
+    assert b.steps[z] == start                                 # away and back
+    assert not b.start_auto_sgt(_joint_index(b, 'FOCUS'), 100)[0]   # a TMC2209

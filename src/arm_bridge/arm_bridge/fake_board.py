@@ -2,7 +2,9 @@
 
 Lets arm_bridge (and RViz) run with no hardware. The simulation follows the
 protocol spec (docs/control_system_decisions.md, section 4): the queue, limits,
-GO/END, STOP with a ramp-down, the watchdog, and HOME (a slow move to step 0).
+GO/END, STOP with a ramp-down, the watchdog, and HOMECFG/HOME (stall homing, D-38): each
+homed joint has a pretend hard stop at its HOMECFG stop_pos, taking the board's counted
+position as the truth, and moves at the homing rate without ramps.
 It does not simulate missed steps, endstops or the drivers, except for the bench build's
 STALLSEEK (arm_bench's focus stall test): a pretend lens whose focus ring has hard stops
 FAKE_LENS_SPAN steps apart, with made-up StallGuard readings.
@@ -29,8 +31,9 @@ import tty
 from collections import deque
 
 from arm_bridge import protocol as p
+from arm_bridge.fake_homing import HomingSim, new_rng
 
-FIRMWARE = {2: 'fake-0.5', 3: 'fake-0.6'}   # in step with the real sketches' versions
+FIRMWARE = {2: 'fake-0.5', 3: 'fake-0.8'}   # in step with the real sketches' versions
 
 # The pretend lens for STALLSEEK: the ring's two hard stops are this many steps apart, a
 # little short of what arm_config's arm.yaml predicts (300 deg x 916.73 = 4800), so the test
@@ -48,7 +51,9 @@ class BoardSim:
     """The board's logic, with time passed in, so tests can run it without waiting."""
 
     def __init__(self, queue_size=64, max_rate=40000, watchdog=0.25, ramp_time=0.1,
-                 home_time=2.0, proto=p.PROTOCOL_VERSION):
+                 home_speedup=1.0, proto=p.PROTOCOL_VERSION, seed=None):
+        """home_speedup: homing moves run this many times faster than their rate (tests).
+        seed: for the made-up StallGuard noise (tests)."""
         self.proto = proto
         self.pending = []                    # DRIVER rows since HELLO or COMMIT (v3)
         self.drivers = None if proto >= 3 else []   # the committed table: (name, joint, ...)
@@ -56,10 +61,15 @@ class BoardSim:
         self.max_rate = max_rate
         self.watchdog = watchdog
         self.ramp_time = ramp_time
-        self.home_time = home_time
+        self.home_speedup = home_speedup
 
         self.state = p.IDLE
-        self.homed = False
+        self.known = [False] * len(p.JOINTS)   # position known (HOME or SETPOS)
+        self.found = [False] * len(p.JOINTS)   # position from HOME, since last lost
+        self.home_cfg = {}                     # joint index -> HOMECFG values (dict)
+        self.home_sg = {}                      # joint index -> HOMESG values (dict)
+        self.true_off = [0.0] * len(p.JOINTS)  # pretend truth - counted position (slips)
+        self.rng = new_rng(seed)
         self.enabled = False
         self.power = [False] * len(p.JOINTS)   # per joint (bench build: ENABLE <joint>)
         self.limits = {}                     # joint index -> (min, max, max_rate)
@@ -68,7 +78,7 @@ class BoardSim:
         self.ended = False
         self.segment = None                  # (seq, start, targets, t_start, dur) playing now
         self.ramp = None                     # (start, velocity, t_start, event) when ramping down
-        self.home_move = None                # (start, t_start) while homing
+        self.home_move = None                # the HomingSim going (HOME or SGSCAN)
         self.last_rx = 0.0
         self._seq = 0
         self.lens = float(FAKE_LENS_SPAN)   # STALLSEEK's ring: steps from the infinity stop
@@ -110,9 +120,19 @@ class BoardSim:
     def _cmd_info(self, args, now, out):
         return {'firmware': FIRMWARE}
 
+    @property
+    def homed(self):
+        return all(self.known)
+
+    def forget(self):
+        self.known = [False] * len(p.JOINTS)
+        self.found = [False] * len(p.JOINTS)
+
     def _cmd_hello(self, args, now, out):
         self._halt()
         self.limits = {}
+        self.home_cfg = {}
+        self.home_sg = {}
         if self.state != p.FAULT:
             self.state = p.IDLE
         values = {'proto': self.proto, 'fw': FIRMWARE[self.proto], 'queue': self.queue_size,
@@ -122,7 +142,7 @@ class BoardSim:
             values.update(max_spin_rate=20000, watchdog_ms=round(self.watchdog * 1000),
                           min_seg_us=p.MIN_SEGMENT_US, max_seg_us=p.MAX_SEGMENT_US,
                           min_stall_ma=50, configured=int(self.configured),
-                          joints=','.join(p.JOINTS))
+                          homing='stall', joints=','.join(p.JOINTS))
         return values
 
     def _cmd_driver(self, args, now, out):
@@ -185,7 +205,7 @@ class BoardSim:
         self._need_state(p.IDLE, p.FAULT)
         self._switch(args, False, 'DISABLE')
         if not args:
-            self.homed = False
+            self.forget()
 
     def _switch(self, args, on, command):
         """All joints, or (bench build) only the joints named; homed is left alone."""
@@ -196,23 +216,142 @@ class BoardSim:
             self.power[p.JOINTS.index(n)] = on
         self.enabled = any(self.power)
 
+    # ----- stall homing (D-38, D-36): fake_homing.py runs the sequence -----------
+
+    def joint_rows(self, joint):
+        return [row for row in self.drivers or () if row[1] == p.JOINTS[joint]]
+
+    def joint_driver_kind(self, joint):
+        return self.joint_rows(joint)[0][3]
+
+    def joint_microsteps(self, joint):
+        return self.joint_rows(joint)[0][6]
+
+    def joint_driver_count(self, joint):
+        return len(self.joint_rows(joint))
+
+    def _homing_kind(self, joint):
+        """'5160' or '2209' if stall homing can use the joint's drivers, else refuse."""
+        rows = self.joint_rows(joint)
+        kinds = {row[3] for row in rows}
+        if kinds == {'5160'} or (kinds == {'2209'} and len(rows) == 1):
+            return kinds.pop()
+        raise _Refused(p.BAD_ARGS, 'stall homing needs TMC5160 drivers or one TMC2209')
+
+    def _check_sg(self, joint, sgt, current):
+        kind = self._homing_kind(joint)
+        if kind == '5160' and not -64 <= sgt <= 63:
+            raise _Refused(p.BAD_ARGS, 'sgt -64..63 (TMC5160 SGT)')
+        if kind == '2209' and not 0 <= sgt <= 255:
+            raise _Refused(p.BAD_ARGS, 'sgt 0..255 (TMC2209 SGTHRS)')
+        run = self.joint_rows(joint)[0][5]
+        if not 50 <= current <= run:
+            raise _Refused(p.BAD_ARGS, f'current 50..{run} mA (up to the run current)')
+
+    def _joint_arg(self, args, count, usage):
+        if len(args) != count or args[0].upper() not in p.JOINTS:
+            raise _Refused(p.BAD_ARGS, usage)
+        return p.JOINTS.index(args[0].upper())
+
+    def _cmd_homecfg(self, args, now, out):
+        if self.proto < 3:
+            return self._cmd_unknown(args, now, out)
+        self._need_configured()
+        self._need_state(p.IDLE, p.FAULT)
+        joint = self._joint_arg(args, 10, 'HOMECFG <joint> <dir> <rate> <fast_rate> <accel> '
+                                '<search> <stop_pos> <backoff> <clearance> <retouch>')
+        direction, rate, fast, accel, search, stop, backoff, clearance, retouch = _ints(args[1:])
+        self._homing_kind(joint)
+        if (direction not in (1, -1) or not 0 < rate <= 20000 or not 0 < fast <= 20000
+                or not 0 < accel <= 1000000 or search <= 0 or min(backoff, clearance,
+                                                                  retouch) < 0):
+            raise _Refused(p.BAD_ARGS, 'dir +-1, rates 1..20000, accel 1..1000000, search > 0, '
+                           'backoff/clearance/retouch >= 0')
+        self.home_cfg[joint] = dict(dir=direction, rate=rate, fast_rate=fast, search=search,
+                                    stop=stop, backoff=backoff, clearance=clearance,
+                                    retouch=retouch)
+
+    def _cmd_homesg(self, args, now, out):
+        if self.proto < 3:
+            return self._cmd_unknown(args, now, out)
+        self._need_configured()
+        self._need_state(p.IDLE, p.FAULT)
+        joint = self._joint_arg(args, 9, 'HOMESG <joint> <sgt> <current_ma> <drop_pct> '
+                                '<filter> <confirm> <learn> <touches> <max_spread>')
+        sgt, current, drop, filt, confirm, learn, touches, spread = _ints(args[1:])
+        self._check_sg(joint, sgt, current)
+        if (not 0 <= drop <= 90 or not 1 <= filt <= 8 or not 1 <= confirm <= 8
+                or not 1 <= learn <= 64 or not 0 <= touches <= 5 or spread < 0):
+            raise _Refused(p.BAD_ARGS, 'drop_pct 0..90, filter 1..8, confirm 1..8, learn '
+                           '1..64, touches 0..5, max_spread >= 0')
+        self.home_sg[joint] = dict(sgt=sgt, current=current, drop=drop, filter=filt,
+                                   confirm=confirm, learn=learn, touches=touches,
+                                   max_spread=spread)
+
+    def _check_can_home(self, joint):
+        if not self.power[joint]:
+            raise _Refused(p.DISABLED, f'{p.JOINTS[joint]} is off')
+
     def _cmd_home(self, args, now, out):
         self._need_configured()
         self._need_state(p.IDLE)
-        if not self.enabled:
-            raise _Refused(p.DISABLED, 'drivers are off')
-        self.homed = False
+        if not 1 <= len(args) <= 2 or args[0].upper() not in p.JOINTS or (
+                len(args) == 2 and args[1].upper() != 'TRACE'):
+            raise _Refused(p.BAD_ARGS, 'HOME <joint> [TRACE]')
+        joint = p.JOINTS.index(args[0].upper())
+        if not self._has_limits():
+            raise _Refused(p.NO_LIMITS, 'send LIMITS for every joint first')
+        if joint not in self.home_cfg or joint not in self.home_sg:
+            raise _Refused(p.BAD_STATE, f'{p.JOINTS[joint]} needs HOMECFG and HOMESG')
+        if self.home_sg[joint]['touches'] and not self.home_cfg[joint]['retouch']:
+            raise _Refused(p.BAD_STATE, 'touches need retouch > 0')
+        self._check_can_home(joint)
         self.state = p.HOMING
-        self.home_move = (list(self.pos), now)
+        self.home_move = HomingSim(self, joint, self.home_cfg[joint], self.home_sg[joint], now,
+                                   trace=len(args) == 2)
+
+    def _cmd_sgscan(self, args, now, out):
+        """Bench build: a move streaming StallGuard readings (fake_homing.py)."""
+        if self.proto < 3:
+            return self._cmd_unknown(args, now, out)
+        self._need_configured()
+        self._need_state(p.IDLE)
+        joint = self._joint_arg(args, 7, 'SGSCAN <joint> <steps> <rate> <accel> <current_ma> '
+                                '<sgt> <stop 0|1>')
+        steps, rate, accel, current, sgt, stop = _ints(args[1:])
+        if steps == 0 or not 0 < rate <= 20000 or not 0 < accel <= 1000000 or stop not in (0, 1):
+            raise _Refused(p.BAD_ARGS, 'steps != 0, rate 1..20000, accel 1..1000000, stop 0 or 1')
+        self._check_sg(joint, sgt, current)
+        self._check_can_home(joint)
+        # The pretend stop is where HOMECFG put it; without one, the joint moves freely.
+        cfg = dict(self.home_cfg.get(joint, {'dir': 1, 'stop': 10 ** 9}), rate=rate)
+        sg = dict(sgt=sgt, current=current, drop=0, filter=1, confirm=1, learn=1, touches=0,
+                  max_spread=0)
+        self.state = p.HOMING
+        self.home_move = HomingSim(self, joint, cfg, sg, now, trace=True,
+                                   scan=(steps, stop == 1))
+
+    def _update_home(self, now):
+        sim = self.home_move
+        out = sim.update(now)
+        if sim.finished:
+            self.home_move = None
+        return out
 
     def _cmd_setpos(self, args, now, out):
         self._need_configured()
         self._need_state(p.IDLE)
         if len(args) != len(p.JOINTS):
             raise _Refused(p.BAD_ARGS, f'SETPOS <{len(p.JOINTS)} positions>')
-        self.pos = [float(v) for v in _ints(args)]
+        steps = _ints(args)
+        # A joint HOME found stays found if SETPOS leaves it where it is.
+        self.found = [f and k and s == round(v)
+                      for f, k, s, v in zip(self.found, self.known, steps, self.pos)]
+        # The pretend truth stays where it is: only the count changes.
+        self.true_off = [o + v - s for o, v, s in zip(self.true_off, self.pos, steps)]
+        self.pos = [float(v) for v in steps]
         self._lens_ref = self.pos[FOCUS]
-        self.homed = True
+        self.known = [True] * len(p.JOINTS)
 
     def _cmd_seg(self, args, now, out):
         self._need_configured()
@@ -255,9 +394,8 @@ class BoardSim:
         if self.state == p.RUNNING:
             self._start_ramp(now, p.STOPPED)
         elif self.state == p.HOMING:
-            self.home_move = None
-            self.state = p.IDLE
-            out.append(p.format_event(p.STOPPED))
+            self.home_move.stop_requested = True
+            out += self._update_home(now)
         elif self.state == p.IDLE:
             self._halt()
             out.append(p.format_event(p.STOPPED))
@@ -270,6 +408,7 @@ class BoardSim:
                 'limits': int(self._has_limits()),
                 'pos': p.format_positions(round(v) for v in self.pos),
                 'seg': self.segment[0] if self.segment else 0,
+                'found': ','.join(str(int(f)) for f in self.found),
                 'power': ','.join(str(int(on)) for on in self.power)}
 
     def _cmd_clear(self, args, now, out):
@@ -430,20 +569,8 @@ class BoardSim:
                 self.state = p.IDLE
                 self.pos = [float(round(v)) for v in self.pos]
                 out.append(p.format_event(event))
-        if self.state == p.HOMING:
-            start, t0 = self.home_move
-            if now - self.last_rx > self.watchdog:
-                self.home_move = None
-                self.state = p.IDLE
-                out.append(p.format_event(p.WATCHDOG))
-            else:
-                f = min(1.0, (now - t0) / self.home_time)
-                self.pos = [a * (1 - f) for a in start]
-                if f >= 1.0:
-                    self.home_move = None
-                    self.homed = True
-                    self.state = p.IDLE
-                    out.append(p.format_event(p.HOMED))
+        if self.state == p.HOMING:   # no watchdog: every homing move ends by itself
+            out += self._update_home(now)
         self._follow_lens()
         return out
 

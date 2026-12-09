@@ -330,17 +330,18 @@ there, flash over SWD with "connect under reset" (or use USB DFU).
 
 | ID | Decision | Status |
 |---|---|---|
-| D-20 | Every axis homes to a physical switch (no sensorless homing) | Decided |
-| D-21 | Z has a single homing switch | Decided |
+| D-20 | Every axis homes to a physical switch (no sensorless homing) | Superseded for Z and R by D-38 |
+| D-21 | Z has a single homing switch | Superseded by D-38 (Z homes by stall) |
 | D-22 | Homing order: R, Z, Theta, Yaw, Pitch | Superseded by D-26 |
 | D-23 | Switches are optical endstops (slotted optical gates) | Decided |
 | D-24 | Optical endstop wiring and polarity | Proposed |
-| D-25 | Homing direction: Z homes up, R homes outward; Theta/Yaw/Pitch defined later | Partly decided |
+| D-25 | Homing direction: Z homes up, R homes outward; Theta/Yaw/Pitch defined later | Superseded for Z and R by D-38 (Z up, R **in**) |
 | D-26 | Homing order: Pitch, Yaw, Theta, Z, R | Decided |
 | D-27 | Startup procedure: arm placed in its rest position before homing | Decided |
 | D-28 | Long "half-vane" flags so each sensor tells which side of home it's on | Proposed |
 | D-29 | StallGuard as a backup stop during homing | Deferred (later quality-of-life feature) |
-| D-36 | Focus homes by stall detection into the lens's infinity stop (exception to D-20) | Proposed (homing not written yet) |
+| D-36 | Focus homes by stall detection into the lens's infinity stop (exception to D-20) | Built with D-38's sequence (2026-12-08), untested on the lens |
+| D-38 | Z and R home by StallGuard2 into hard stops: Z up to its top stop, R in to fully retracted; one joint at a time, chosen by hand; stall = a drop from the learned free-running reading; fast search then slow touches | Decided (2026-12-08); built, untested on the arm |
 
 **D-20: Switches on every axis.**
 Replaces the earlier idea of using StallGuard (sensorless) on Yaw/Pitch.
@@ -467,7 +468,7 @@ search; it never sets zero.
   optical endstops occupy those endstop pins (D-20). So the firmware polls the registers
   instead of getting an interrupt.
 
-**D-36: Focus homes sensorlessly (proposed).**
+**D-36: Focus homes sensorlessly (built 2026-12-08, with D-38's sequence).**
 The lens has solid hard stops at both ends of its focus throw, and there's no room for an
 optical gate on the ring. Focus homes by driving toward infinity at low current until the
 TMC2209's StallGuard4 trips; that stop is ring angle 0.
@@ -485,6 +486,61 @@ TMC2209's StallGuard4 trips; that stop is ring angle 0.
   (300° × steps_per_unit = 4800), shows the implied lens tooth count, and graphs
   StallGuard live so the threshold can be picked. Bench and run builds are one sketch with a
   `BENCH_TESTS` switch.
+- 2026-12-08, homing built: Focus uses D-38's sequence and detector (arm.yaml `homing:` for
+  FOCUS, `HOME FOCUS`). The TMC2209's SG_RESULT is read over its UART (about 6 ms a read, so
+  at most every 10 ms) for the drop; its DIAG pin (STOP_2, jumper fitted), set by `SGTHRS` =
+  the `sgt` key, is the backstop and is checked from the step interrupt. A DIAG already high
+  before the move is `HOME_FAILED reason=diag_high` (jumper missing or SGTHRS too high). The
+  stop is infinity, ring angle 0.
+
+**D-38: Z and R home by StallGuard into hard stops (2026-12-08).**
+No optical gates on Z and R: each homes by driving into a hard stop until the TMC5160's
+StallGuard2 says the motor stalled. The stop is the joint's position (`stop_at` in arm.yaml).
+- **Z homes up** into its top stop (as D-25, but to a stop, not a gate). **R homes in** to
+  fully retracted (the opposite of D-25's "outward"); fully retracted is R = 0.
+- **One joint at a time, chosen by hand** (the editor's Home ▾ menu, `HOME <joint>`), while
+  Theta, Yaw and Pitch have no homing yet. The arm counts as homed once every joint's
+  position is known, from homing or from "Set home here" (`SETPOS`); "Set home here" keeps
+  the joints that were homed where homing put them.
+- The settings live in arm.yaml's `homing:` block per joint; arm_bridge sends them at
+  connect, in steps, as `HOMECFG` (the moves) and `HOMESG` (the detector).
+- **Detection is relative** (decided 2026-12-08, replacing a fixed `sgt` trip): each approach
+  first *learns* the free-running reading (mean and noise over `learn` readings, once the
+  joint is at speed and has run 60 ms), then calls a stall when the average of `filter`
+  readings falls below baseline − max(`drop` × baseline, 4 σ) for `confirm` averages in a row.
+  The baseline follows slow drift while not dropping. This absorbs what a fixed threshold
+  can't: Z's gravity load going up, temperature, current. `sgt` only places the free-running
+  reading mid-range (TMC5160: aim for 300..500; arm_bench's Auto sgt finds it). Backstops: a
+  0 reading or the TMC5160 stall flag; on a TMC2209, its DIAG pin.
+- **Sequence:** optional clearance away from the stop (the joint may start against it) → a
+  **fast search** toward the stop at `fast_speed`, at most `search` (finds the end) →
+  `touches` (3) × (retreat `retouch`, then approach at `speed`, about 1 motor rev/s) →
+  position = `stop_at` at the **median** touch → if the touches spread more than
+  `max_spread`, `HOME_FAILED reason=spread` → back off `backoff`. arm_config refuses a
+  `retouch`/`clearance` shorter than the *blind distance* an approach needs before it can see
+  a stall (ramp + 60 ms settle + learn + filter + confirm readings).
+- The firmware steps every homing move from the step interrupt. TMC5160 joints read
+  `DRV_STATUS` over SPI once per full step; both Z drivers are tracked separately and either
+  stalling stops Z. No DIAG jumpers on Z/R: STOP_n is not used for them.
+- `HOME <joint> TRACE` streams every reading (`! SG`) and each stopping point (`! TOUCH`), and
+  the bench build's `SGSCAN` streams readings over a plain move: arm_bench's Homing tab plots
+  both and suggests arm.yaml values (copied in by hand, so arm.yaml keeps its comments).
+*Consequences and limits:*
+- SpreadCycle is already on for Theta/Z/R (D-37), which StallGuard2 needs. It works only
+  above some speed (about 1 motor rev/s); the homing speed is set for that (0.04 m/s with the
+  40 mm/rev belt pulley).
+- A trip while moving freely would take a wrong position *silently*; the touches guard
+  against it (an early trip on one touch shows as spread), and HOMED reports the baseline,
+  noise, touch offsets and how many stops the backstop caught rather than the drop (a sign
+  the drop is set too deep). Too shallow a drop grinds into the stop until the backstop or
+  the search runs out.
+- Repeatability is about what StallGuard gives (roughly a full step or two), coarser than an
+  optical gate; the median of 3 slow touches tightens it. Fine for Z, R and Focus.
+- Z's belts aren't tight: homing up into the top stop keeps the slack on the other side.
+  (A down-then-up belt-tension sweep was discussed; not built. The Homing tab's scans can
+  show it.)
+- D-27's rest position still holds; R's clearance move goes outward, so R must not start
+  against its outer stop.
 
 ### Safety
 
@@ -594,11 +650,13 @@ implements it in Python so the bridge can be tested without hardware.
 | `IDLE` | Not moving. Accepts everything. |
 | `RUNNING` | Playing queued segments. Accepts `SEG`, `END`, `STOP`, `STATUS`, `PING`. |
 | `STOPPING` | Ramping down after `STOP`, an underrun or the watchdog. Then `IDLE`. |
-| `HOMING` | Running the homing sequence (D-26). Accepts `STOP`, `STATUS`, `PING`. |
+| `HOMING` | Homing one joint (`HOME`, D-38). Accepts `STOP`, `STATUS`, `PING`. |
 | `FAULT` | Something went wrong that needs `CLEAR`. Clears `homed`. |
 
 Flags reported alongside: `limits` (limits received since `HELLO`), `homed`, `enabled`.
-Motion (`SEG`, `GO`) needs all three.
+Motion (`SEG`, `GO`) needs all three. `homed` = every joint's position is known: from
+`HOME` (that joint) or `SETPOS` (all of them). `DISABLE`, `FAULT` and the bring-up moves
+(`SPIN`) forget them all.
 
 ### Commands
 
@@ -607,19 +665,24 @@ Motion (`SEG`, `GO`) needs all three.
 | `HELLO` | Start of a session: stops any motion, clears the queue and the limits. Sent on connect. | `proto=2 fw=<version> queue=<slots> max_rate=<steps/s>` |
 | `LIMITS <joint> <min> <max> <max_rate>` | Soft limits in steps and top speed in steps/s for one joint (D-06). Needed for all 6 joints before motion. `max_rate` can't exceed the board's `max_rate`. | |
 | `ENABLE` / `DISABLE` | All drivers on / off. `DISABLE` clears `homed` (motors can move unpowered; Z falls, D-31). | |
-| `HOME` | Starts homing (D-26, D-27). Replies at once; finishes with `! HOMED` or `! FAULT code=HOME_FAILED`. | |
-| `SETPOS <theta> <z> <r> <yaw> <pitch> <focus>` | **Bench testing only.** Declares the current position and sets `homed`, for testing before homing works. IDLE only. | |
+| `HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff> <clearance> <retouch>` | A joint's homing moves (D-38), in steps: `dir` ±1 toward the stop, `rate` the touches' and `fast_rate` the search's steps/s (≤ `max_spin_rate`), `accel` steps/s², `search` steps at most, `stop_pos` the position at the stop, `backoff`/`clearance`/`retouch` steps. The joint's drivers must be all TMC5160 or one TMC2209. Forgotten at `HELLO`, like `LIMITS`. v3 boards that report `homing=stall` in `HELLO`. | |
+| `HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches> <max_spread>` | Its stall detector (D-38): `sgt` TMC5160 SGT −64..63 or TMC2209 SGTHRS 0..255 (the DIAG backstop), `current_ma` while homing (up to the run current), `drop_pct` 0..90 (0 = backstop only), `filter` 1..8 readings averaged, `confirm` 1..8 averages below, `learn` 1..64 readings for the baseline, `touches` 0..5, `max_spread` steps (0 = no check). Forgotten at `HELLO`. | |
+| `HOME <joint> [TRACE]` | Homes one joint (D-38). IDLE, motors on, `LIMITS`, its `HOMECFG` and `HOMESG` sent (`touches` > 0 needs `retouch` > 0). Replies at once; finishes with `! HOMED`, `! STOPPED` (after `STOP`) or `! FAULT code=HOME_FAILED`. `TRACE` adds `! SG` per reading and `! TOUCH` per stop. The other joints keep their positions. No watchdog while homing: every move of it ends by itself. | |
+| `SETPOS <theta> <z> <r> <yaw> <pitch> <focus>` | Declares the current position of every joint and sets `homed` ("Set home here", for the joints with no homing). A joint `HOME` found stays found only if its value is unchanged. IDLE only. | |
 | `SEG <dur_us> <6 targets>` | Queue one segment. | |
 | `GO` | Start playing the queue. | |
 | `END` | No more segments in this run. | |
 | `STOP` | Clear the queue and ramp down to a stop; `! STOPPED` when still. Never refused. | |
-| `STATUS` | Report the state. | `state=<S> homed=0/1 enabled=0/1 limits=0/1 pos=<6 comma-separated> seg=<seq of the segment playing, or 0>` |
+| `STATUS` | Report the state. | `state=<S> homed=0/1 enabled=0/1 limits=0/1 pos=<6 comma-separated> seg=<seq of the segment playing, or 0> found=<6 x 0/1: position from HOME>` |
 | `CLEAR` | `FAULT` → `IDLE`. | |
 | `PING` | Nothing (keeps the watchdog fed). | |
 
 Bring-up commands (`INFO`, `DRIVERS`, `ENDSTOPS`, `SPIN`) stay for hand testing in `IDLE`;
 the bridge doesn't use them. The bench build (`BENCH_TESTS 1`) adds `STALLSEEK` for
-arm_bench's focus stall test (D-36); see firmware/README.md. It also adds **single-joint
+arm_bench's focus stall test (D-36), and `SGSCAN <joint> <steps> <rate> <accel> <current_ma>
+<sgt> <stop 0|1>` for its Homing tab: a plain move streaming `! SG` (with `stop 1` it stops at
+the backstop), ending with `! SCANNED joint= pos= moved= hard=0/1`; the joint is no longer
+found if it stalled. See firmware/README.md. It also adds **single-joint
 power**, so a bench test can power only the motor under test:
 
 - `ENABLE <joint> [joint ...]` / `DISABLE <joint> [joint ...]` switch only those joints
@@ -644,7 +707,8 @@ The run build has none of this; the bridge doesn't use it.
 | `QUEUE_FULL` | `SEG` with no free slot |
 | `OUT_OF_LIMITS` | A segment target is outside a joint's limits |
 | `TOO_FAST` | A segment needs a joint faster than its `max_rate` |
-| `NOT_IMPLEMENTED` | Command exists in the spec but not in this firmware yet (`HOME` until step 5) |
+| `NOT_IMPLEMENTED` | Command exists in the spec but not in this firmware yet |
+| `NO_ANSWER` | `HOME`: a driver of the joint didn't answer (motor power off?) |
 
 ### Events
 
@@ -654,12 +718,14 @@ The run build has none of this; the bridge doesn't use it.
 | `! STOPPED` | Finished ramping down after `STOP`; now `IDLE`. |
 | `! UNDERRUN` | Queue ran empty without `END`; ramped down; now `IDLE`. |
 | `! WATCHDOG` | No message from the PC for 250 ms while moving; ramped down; now `IDLE`. |
-| `! HOMED` | Homing finished. |
-| `! FAULT code=<CODE>` | Entered `FAULT`. |
+| `! HOMED joint=<J> pos=<steps> searched=<steps> touches=<offsets from the median, or -> spread=<steps> hard=<n> base=<n> noise=<n>` | Homing finished: the joint's position now, how far the fast search went, each touch's offset from the median, their spread, how many stops the backstop caught (not the drop), and the last learned baseline and noise (−1: none). |
+| `! FAULT code=<CODE> [key=value...]` | Entered `FAULT`. `HOME_FAILED` adds `joint=`, `reason=` `no_stall` (nothing within `search`, or a touch went `2 × retouch`), `spread` (touches beyond `max_spread`), `low_baseline` (free-running reading under 30: raise `sgt`), `no_answer` (a driver went quiet) or `diag_high` (TMC2209 DIAG high before any stall), and `pass=` (0 = the fast search), `searched=`, `spread=`, `base=`, `noise=`. |
+| `! SG pass=<n> pos=<steps> sg=<reading[,second driver]> base=<n> thr=<n>` | `HOME … TRACE` / `SGSCAN`: one StallGuard reading (`base`/`thr` −1 while learning, and in scans). |
+| `! TOUCH pass=<n> pos=<steps> how=drop\|hard` | `HOME … TRACE`: where a pass stopped and what caught it. |
 
 ### Watchdog
 
-While `RUNNING` or `HOMING`, any received line feeds the watchdog. The bridge polls
+While `RUNNING`, any received line feeds the watchdog (not while `HOMING`, D-38). The bridge polls
 `STATUS` every 20 ms, so a frozen PC or a dropped USB link stops the arm within 250 ms
 (D-32). The 250 ms is a starting value.
 
@@ -669,8 +735,8 @@ While `RUNNING` or `HOMING`, any received line feeds the watchdog. The bridge po
 > 1 HELLO                          < 1 OK q=64 proto=2 fw=0.4 queue=64 max_rate=40000
 > 2 LIMITS THETA -20000 20000 8000 < 2 OK q=64     (and the other 5 joints)
 > 7 ENABLE                         < 7 OK q=64
-> 8 HOME                           < 8 OK q=64
-                                   < ! HOMED
+> 8 HOME Z                         < 8 OK q=64
+                                   < ! HOMED joint=Z pos=35600 searched=35984 touches=-8,0,16 spread=24 hard=0 base=229 noise=10
 > 9 SEG 400000 1200 0 0 0 0 4000   < 9 OK q=63     (move to the path's start)
 > 10 SEG 20000 1215 3 0 0 0 3990   < 10 OK q=62    (path points...)
 > 40 GO                            < 40 OK q=34
@@ -698,7 +764,10 @@ Each step is testable on its own before the next. Status in brackets.
    `firmware/arm_firmware/arm_firmware.ino`. Unit-tested on the PC and run against
    `arm_bridge` while the firmware was a PlatformIO project; those PC builds were removed
    with D-02's revision. Not yet tested on the board]
-5. **Homing** with the optical switches, in the order Pitch, Yaw, Theta, Z, R.
+5. **Homing.** [Z, R and Focus by StallGuard (D-38, D-36): `HOMECFG`/`HOMESG`/`HOME
+   <joint> [TRACE]` in `firmware/arm_firmware_v3`, fake board, bridge, the editor's Home ▾
+   menu and arm_bench's Homing tab written and tested against the fake board; not yet run on
+   the arm. Theta, Yaw, Pitch: not yet]
 6. **Safety:** `STOP`, watchdog, soft limits, e-stop input.
 7. **`arm_bridge`** package and the WSL usbipd / udev setup. [`arm_bridge` and the fake
    board written and tested against each other (`preview.launch.py arm:=fake`); udev rule
@@ -718,11 +787,12 @@ Each step is testable on its own before the next. Status in brackets.
 | Q2 | Transmission for each joint | D-15 |
 | Q3 | How Z holds when unpowered (belt-driven): brake, worm gearbox, or counterbalance? (mechanical team) | D-31 |
 | Q4 | Add a physical e-stop? If so, what does it cut, and how is the board logic powered? | D-30 (deferred) |
-| Q5 | Can the mechanical team use half-vane flags? | D-28 |
+| Q5 | Can the mechanical team use half-vane flags (now only Theta, Yaw, Pitch)? | D-28 |
 | Q6 | Homing direction for Theta, Yaw, Pitch; can Theta reach its gate from both sides? | D-25 |
 | Q7 | Optical endstop model, supply voltage, and output when blocked | D-24 |
 | Q8 | Confirm the ⚠ Verify items against the Octopus Pro manual and driver datasheets | D-10, D-13, D-20, D-24 |
 | Q9 | Which lens focal length do we have? Lens gear and motor pinion tooth counts? | D-35 |
+| Q10 | Where is Z's top hard stop (arm.yaml `stop_at`, now the soft max 0.45 m)? Which `sgt`, `drop`, speeds and current home Z, R and Focus reliably (arm_bench's Homing tab)? | D-38 |
 
 ---
 
@@ -744,3 +814,5 @@ Each step is testable on its own before the next. Status in brackets.
 | 2026-11-07 | Yaw, Pitch and Focus transmissions recorded from the CAD and McMaster parts (D-15); `arm.yaml` updated. |
 | 2026-11-07 | Slots reassigned (D-16): Focus/Pitch/Yaw on Driver1–3, R/Z2/Z1/Theta on Driver4–7; endstops moved to match each slot (Focus's stall input is now STOP_1). |
 | 2026-11-07 | Pitch and Focus swapped (Pitch on Driver1, Focus on Driver2). Firmware now derives each endstop from its driver's slot. Every driver on one 24 V supply (D-13). |
+| 2026-12-08 | Z and R home by StallGuard2 into hard stops, Z up and R in, one joint at a time (D-38; supersedes D-20/D-21/D-25 for Z and R). Protocol: `HOMECFG`, `HOME <joint>`, `STATUS found=`, `HELLO homing=stall`, `NO_ANSWER`; no watchdog while homing. Firmware v3 0.7. |
+| 2026-12-08 | Stall detection made relative (learned baseline, drop, filter, confirm) with a fast search then 3 slow touches (median, spread check); Focus homing built on it (D-36). Protocol: `HOMECFG` reshaped (fast_rate, retouch; sgt/current moved), new `HOMESG`, `HOME <joint> TRACE`, bench `SGSCAN`; events `SG`, `TOUCH`, `SCANNED`; `HOMED`/`HOME_FAILED` fields. arm_bench Homing tab. Firmware v3 0.8. |

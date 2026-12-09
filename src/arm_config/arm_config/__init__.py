@@ -10,6 +10,7 @@ test can use it.
     j = cfg.joint('THETA')
     j.steps_per_unit, j.min, j.max, j.continuous, j.drivers, j.unit
     j.to_steps(x), j.to_units(s), j.step_limits(), j.max_rate()
+    j.homing, j.homecfg_args(), j.homesg_args()   # stall homing (None, or HOMECFG/HOMESG args)
     cfg.jog.lateral.speed, cfg.jog.z.accel, ...   # live jogging's camera limits (None: none)
 
 `JointConfig.min/max` are the limits the planner, jogging and the board use. For a continuous
@@ -39,6 +40,16 @@ MAX_CURRENT_MA = {'TMC5160': 2400, 'TMC2209': 1750}
 MAX_DRIVER_NAME = 7
 BOARD_TYPE = {'TMC5160': '5160', 'TMC2209': '2209'}   # as DRIVER sends it
 KINDS = {'revolute': 'rad', 'prismatic': 'm', 'focus': 'rad'}
+HOMING_METHODS = ('stall',)
+# The `sgt` each driver type takes: TMC5160 SGT (shifts the StallGuard2 reading's range),
+# TMC2209 SGTHRS (its DIAG pin trips at SG_RESULT <= 2 x SGTHRS).
+SGT_RANGE = {'TMC5160': (-64, 63), 'TMC2209': (0, 255)}
+# The firmware's homing constants (arm_firmware_v3), for the blind-distance check.
+HOME_SETTLE_S = 0.060        # StallGuard ignored this long once at speed
+HOME_UART_SAMPLE_S = 0.010   # TMC2209: at most one reading this often
+MAX_TOUCHES = 5
+MAX_FILTER = 8
+MAX_LEARN = 64
 
 
 class ConfigError(ValueError):
@@ -52,6 +63,35 @@ class DriverConfig:
     type: str                  # TMC5160 | TMC2209
     run_current_ma: int
     invert_dir: bool = False
+
+
+@dataclass(frozen=True)
+class HomingConfig:
+    """A joint's `homing:` block (D-38, D-36): find a hard stop by StallGuard. Units are the
+    joint's (m or rad, per s, per s^2)."""
+    direction: int         # +1 / -1: the way to the hard stop
+    speed: float           # the touches (the accurate approaches)
+    fast_speed: float      # the first search, which finds the stop roughly
+    accel: float
+    search: float          # longest first search before giving up
+    stop_at: float         # the joint's position against the stop
+    backoff: float         # moved off the stop at the end
+    sgt: int               # TMC5160 SGT -64..63 / TMC2209 SGTHRS 0..255
+    current_ma: int        # driver current while homing
+    clearance: float = 0.0   # moved away from the stop first (0: not)
+    touches: int = 3       # slow approaches after the first search (0: that search alone)
+    retouch: float = 0.0   # backed off before each touch
+    max_spread: float = 0.0  # touches further apart: HOME_FAILED (0: no check)
+    drop: float = 0.4      # stall = the averaged reading this fraction under the baseline
+    filter: int = 3        # readings averaged
+    confirm: int = 2       # averages in a row under the threshold
+    learn: int = 16        # readings that make the baseline
+    method: str = 'stall'
+
+    @property
+    def end(self):
+        """Where the joint is once homed."""
+        return self.stop_at - self.direction * self.backoff
 
 
 @dataclass
@@ -72,6 +112,7 @@ class JointConfig:
     limit_max: float = None
     transmission: dict = field(default_factory=dict)
     drivers: tuple = ()
+    homing: HomingConfig = None
 
     def __post_init__(self):
         if self.limit_min is None:
@@ -101,6 +142,40 @@ class JointConfig:
         """Top speed for the board, steps/s: a margin over max_velocity, because rounding
         positions to whole steps makes short segments look slightly faster."""
         return math.ceil(self.max_velocity * abs(self.steps_per_unit) * 1.1 + 100)
+
+    def homecfg_args(self):
+        """HOMECFG's arguments (the moves), in steps: (joint, dir, rate, fast_rate, accel,
+        search, stop_pos, backoff, clearance, retouch). None if the joint has no homing."""
+        h = self.homing
+        if h is None:
+            return None
+        spu = abs(self.steps_per_unit)
+        direction = h.direction if self.steps_per_unit > 0 else -h.direction
+        return (self.name, direction, max(1, round(h.speed * spu)),
+                max(1, round(h.fast_speed * spu)), max(1, round(h.accel * spu)),
+                math.ceil(h.search * spu), self.to_steps(h.stop_at), round(h.backoff * spu),
+                round(h.clearance * spu), round(h.retouch * spu))
+
+    def homesg_args(self):
+        """HOMESG's arguments (the stall detection): (joint, sgt, current_ma, drop_pct,
+        filter, confirm, learn, touches, max_spread steps). None if no homing."""
+        h = self.homing
+        if h is None:
+            return None
+        return (self.name, h.sgt, h.current_ma, round(h.drop * 100), h.filter, h.confirm,
+                h.learn, h.touches, round(h.max_spread * abs(self.steps_per_unit)))
+
+    def blind_distance(self, speed):
+        """How far an approach at `speed` goes before it can see a stall: the ramp, the
+        settle time, and the readings that learn the baseline and fill the average (one
+        per full step; a TMC2209 at most one per 10 ms)."""
+        h = self.homing
+        full_step = self.microsteps / abs(self.steps_per_unit)
+        per_reading = full_step
+        if self.drivers[0].type == 'TMC2209':
+            per_reading = max(full_step, speed * HOME_UART_SAMPLE_S)
+        readings = h.learn + h.filter + h.confirm
+        return speed * speed / (2 * h.accel) + speed * HOME_SETTLE_S + readings * per_reading
 
 
 @dataclass(frozen=True)
@@ -290,6 +365,7 @@ def _joint(name, raw, full_steps, lens):
         raise ConfigError(f'{name}: every driver on a joint needs the same run_current_ma '
                           f'(D-12), got {sorted(currents)}')
 
+    homing = _homing(name, raw.get('homing'), lo, hi, drivers)
     home = float(need('home'))
     continuous = bool(raw.get('continuous', False))
     if continuous:
@@ -297,13 +373,114 @@ def _joint(name, raw, full_steps, lens):
         eff_lo, eff_hi = home - wide, home + wide
     else:
         eff_lo, eff_hi = lo, hi
-    return JointConfig(
+    joint = JointConfig(
         name=name, urdf_name=str(need('urdf_name')), steps_per_unit=spu, home=home,
         min=eff_lo, max=eff_hi, max_velocity=float(need('max_velocity')),
         max_accel=float(need('max_accel')), microsteps=microsteps,
         motor_steps_per_rev=full_steps * microsteps,
         kind=kind, continuous=continuous,
-        limit_min=lo, limit_max=hi, transmission=dict(raw['transmission']), drivers=drivers)
+        limit_min=lo, limit_max=hi, transmission=dict(raw['transmission']), drivers=drivers,
+        homing=homing)
+    _check_blind(joint)
+    return joint
+
+
+HOMING_KEYS = {'method', 'direction', 'speed', 'fast_speed', 'accel', 'search', 'stop_at',
+               'backoff', 'clearance', 'touches', 'retouch', 'max_spread', 'drop', 'filter',
+               'confirm', 'learn', 'sgt', 'current_ma'}
+HOMING_REQUIRED = {'direction', 'speed', 'fast_speed', 'accel', 'search', 'stop_at', 'backoff',
+                   'sgt', 'current_ma'}
+
+
+def _homing(name, raw, lo, hi, drivers):
+    """A joint's `homing:` block, checked (None if there is none). The blind-distance checks
+    need the whole joint: _check_blind runs after."""
+    if raw is None:
+        return None
+    where = f'{name}: homing'
+    if not isinstance(raw, dict):
+        raise ConfigError(f'{where} must be a mapping')
+    unknown = sorted(set(raw) - HOMING_KEYS)
+    if unknown:
+        raise ConfigError(f'{where}: unknown {", ".join(unknown)}')
+    missing = sorted(HOMING_REQUIRED - set(raw))
+    if missing:
+        raise ConfigError(f'{where}: missing {", ".join(missing)}')
+    method = raw.get('method', 'stall')
+    if method not in HOMING_METHODS:
+        raise ConfigError(f'{where}: method {method!r} is not one of {HOMING_METHODS}')
+    d = HomingConfig(0, 0, 0, 0, 0, 0, 0, 0, 0)   # for the defaults
+    h = HomingConfig(
+        direction=int(raw['direction']), speed=float(raw['speed']),
+        fast_speed=float(raw['fast_speed']), accel=float(raw['accel']),
+        search=float(raw['search']), stop_at=float(raw['stop_at']),
+        backoff=float(raw['backoff']), sgt=int(raw['sgt']), current_ma=int(raw['current_ma']),
+        clearance=float(raw.get('clearance', d.clearance)),
+        touches=int(raw.get('touches', d.touches)), retouch=float(raw.get('retouch', d.retouch)),
+        max_spread=float(raw.get('max_spread', d.max_spread)),
+        drop=float(raw.get('drop', d.drop)), filter=int(raw.get('filter', d.filter)),
+        confirm=int(raw.get('confirm', d.confirm)), learn=int(raw.get('learn', d.learn)),
+        method=method)
+    if h.direction not in (1, -1):
+        raise ConfigError(f'{where}: direction must be +1 or -1')
+    if not (h.speed > 0 and h.fast_speed > 0 and h.accel > 0 and h.search > 0):
+        raise ConfigError(f'{where}: speed, fast_speed, accel and search must be above 0')
+    if min(h.backoff, h.clearance, h.retouch, h.max_spread) < 0:
+        raise ConfigError(f'{where}: backoff, clearance, retouch and max_spread can\'t be '
+                          'negative')
+    if not 0 <= h.touches <= MAX_TOUCHES:
+        raise ConfigError(f'{where}: touches must be 0..{MAX_TOUCHES}')
+    if h.touches and not h.retouch > 0:
+        raise ConfigError(f'{where}: touches need a retouch distance above 0')
+    if not 0 <= h.drop <= 0.9:
+        raise ConfigError(f'{where}: drop must be 0..0.9 (a fraction of the baseline; 0 = '
+                          'the backstop alone)')
+    if not (1 <= h.filter <= MAX_FILTER and 1 <= h.confirm <= 8 and 1 <= h.learn <= MAX_LEARN):
+        raise ConfigError(f'{where}: filter 1..{MAX_FILTER}, confirm 1..8, learn '
+                          f'1..{MAX_LEARN}')
+    types = {drv.type for drv in drivers}
+    if types == {'TMC5160'}:
+        kind = 'TMC5160'
+    elif types == {'TMC2209'} and len(drivers) == 1:
+        kind = 'TMC2209'
+    else:
+        raise ConfigError(f'{where}: stall homing needs TMC5160 drivers or a single TMC2209')
+    sgt_lo, sgt_hi = SGT_RANGE[kind]
+    if not sgt_lo <= h.sgt <= sgt_hi:
+        raise ConfigError(f'{where}: sgt {h.sgt} is outside {sgt_lo}..{sgt_hi} for a {kind}')
+    run = drivers[0].run_current_ma
+    if not MIN_CURRENT_MA <= h.current_ma <= run:
+        raise ConfigError(f'{where}: current_ma {h.current_ma} is outside '
+                          f'{MIN_CURRENT_MA}..{run} (the run current)')
+    # The soft limit on the stop's side can't be past the stop, and homing must end inside
+    # the limits.
+    if (h.direction > 0 and hi > h.stop_at + 1e-9) or (h.direction < 0 and lo < h.stop_at - 1e-9):
+        raise ConfigError(f'{where}: the {"max" if h.direction > 0 else "min"} limit is past '
+                          f'the hard stop (stop_at {h.stop_at})')
+    if not lo - 1e-9 <= h.end <= hi + 1e-9:
+        raise ConfigError(f'{where}: stop_at - direction x backoff = {h.end:g} is outside the '
+                          f'limits [{lo}, {hi}]')
+    return h
+
+
+def _check_blind(j):
+    """Each approach must start far enough from the stop to see the stall: the retouch at
+    `speed`, the clearance (the joint may start against the stop) at `fast_speed`."""
+    h = j.homing
+    if h is None:
+        return
+    where = f'{j.name}: homing'
+    if h.touches:
+        need = j.blind_distance(h.speed)
+        if h.retouch < need:
+            raise ConfigError(f'{where}: retouch {h.retouch:g} is shorter than an approach at '
+                              f'speed needs to see a stall ({need:.4g}: ramp, settle, learn '
+                              'and filter); raise it, or raise accel / lower learn')
+    if h.clearance:
+        need = j.blind_distance(h.fast_speed)
+        if h.clearance < need:
+            raise ConfigError(f'{where}: clearance {h.clearance:g} is shorter than the first '
+                              f'search needs to see a stall ({need:.4g}); raise it')
 
 
 def _jog(raw):

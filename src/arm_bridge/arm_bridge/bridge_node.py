@@ -5,10 +5,11 @@ on /arm/run, streams it to the board (D-09). Publishes the board's position on
 /joint_states (so RViz shows the real arm) and an ArmStatus on /arm/status for
 the editor panel.
 
-Services (std_srvs): /arm/run, /arm/stop, /arm/home, /arm/clear (Trigger),
-/arm/enable (SetBool), and /arm/assume_homed (Trigger, bench testing only:
-tells the board it is sitting at the home position). /arm/move_joint
-(MoveJoint) moves one joint, for the manual jogging window.
+Services (std_srvs): /arm/run, /arm/stop, /arm/clear (Trigger), /arm/enable
+(SetBool), and /arm/assume_homed (Trigger: tells the board the joints that have no homing
+are sitting at the home position). /arm/home_joint (HomeJoint) homes one joint by its
+arm.yaml homing (D-38). /arm/move_joint (MoveJoint) moves one joint, for the manual
+jogging window.
 
 Live jogging (docs/controller_jog_plan.md): /arm/jog_enable (SetBool) switches it on (off at
 startup); then JogCommands on /arm/jog (from arm_teleop) drive the arm. The arm geometry for
@@ -24,7 +25,7 @@ import time
 
 import rclpy
 from camera_path_interfaces.msg import ArmStatus, JogCommand
-from camera_path_interfaces.srv import MoveJoint
+from camera_path_interfaces.srv import HomeJoint, MoveJoint
 import camera_path_topics as topics
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -80,12 +81,13 @@ class BridgeNode(Node):
         self.create_subscription(JointTrajectory, TRAJECTORY_TOPIC, self._on_trajectory,
                                  LATCHED_QOS)
         b = self._bridge
-        for name, function in (('run', self._run), ('stop', b.stop), ('home', b.home),
-                               ('clear', b.clear), ('assume_homed', b.assume_homed)):
+        for name, function in (('run', self._run), ('stop', b.stop), ('clear', b.clear),
+                               ('assume_homed', b.assume_homed)):
             self.create_service(Trigger, topics.arm_trigger(name),
                                 self._trigger_handler(function))
         self.create_service(SetBool, topics.ARM_ENABLE, self._on_enable)
         self.create_service(MoveJoint, topics.ARM_MOVE_JOINT, self._on_move_joint)
+        self.create_service(HomeJoint, topics.ARM_HOME_JOINT, self._on_home_joint)
         self.create_service(SetBool, topics.ARM_JOG_ENABLE, self._on_jog_enable)
         self.create_subscription(JogCommand, JOG_TOPIC, self._on_jog, 10)
 
@@ -164,6 +166,10 @@ class BridgeNode(Node):
             request.relative, request.speed_scale)
         return response
 
+    def _on_home_joint(self, request, response):
+        response.success, response.message = self._call(self._bridge.home, request.joint)
+        return response
+
     def _run(self):
         msg = self._trajectory
         if msg is None or not msg.points:
@@ -217,6 +223,9 @@ class BridgeNode(Node):
             status.steps = [int(v) for v in board['pos'].split(',')]
             status.lower = [float(j.min) for j in joints]
             status.upper = [float(j.max) for j in joints]
+            found = board.get('found', '').split(',')
+            status.found = [f == '1' for f in found] if len(found) == len(joints) else []
+            status.homeable = [self._config.joint(n).urdf_name for n in b.homeable]
         self._status_pub.publish(status)
 
 

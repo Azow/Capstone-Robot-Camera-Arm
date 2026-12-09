@@ -1,11 +1,13 @@
 """Motor test bench window: find each joint's top speed and acceleration without encoders.
 
-Two tests, one tab each. Speed / accel: put a marker at the joint's lower end, set the lower and upper ends, then
+Two tests and the homing tuner, one tab each. Speed / accel: put a marker at the joint's lower end, set the lower and upper ends, then
 run out-and-back cycles at a speed and acceleration. Every test ends back at the lower end:
 if the marker still lines up, no steps were skipped (a skip loses 4 full steps, 7.2 deg at
 the motor, so it shows). Mark it Acceptable or Skipped and it goes into results.csv.
 Focus stall test (stall_panel.py, needs the bench firmware build): measures the focus
 ring's throw between its hard stops by StallGuard and compares it with arm.yaml.
+Homing (homing_panel.py): tune Z/R/Focus stall homing with HOME TRACE and SGSCAN plots,
+Auto sgt, and suggested arm.yaml values (scans need the bench build).
 
 Esc stops. Space stops and disables every driver (an emergency stop), except while typing
 in the console box.
@@ -34,6 +36,7 @@ import arm_config
 from arm_bridge.planner import load_config
 
 from arm_bench import results
+from arm_bench.homing_panel import HomingPanel
 from arm_bench.stall_panel import StallPanel
 from arm_bench.bench import (
     MAX_TEST_RATE, Bench, display_to_steps, motor_rev_s, steps_to_display, unit,
@@ -146,6 +149,8 @@ class MotorTestWindow(QWidget):
         self.modes = QTabWidget()
         self.modes.addTab(speed_page, 'Speed / accel test')
         self.modes.addTab(self.stall_panel, 'Focus stall test')
+        self.homing_panel = HomingPanel(self)
+        self.modes.addTab(self.homing_panel, 'Homing')
         self.modes.currentChanged.connect(self._follow_selection)
         layout.addWidget(self.modes, 2)
 
@@ -404,6 +409,8 @@ class MotorTestWindow(QWidget):
         joint picked in the speed test."""
         if self.modes.currentWidget() is self.stall_panel:
             return self.stall_panel.joint_index
+        if self.modes.currentWidget() is self.homing_panel:
+            return self.homing_panel.joint_index
         return self._joint()
 
     def _fmt(self, steps):
@@ -674,6 +681,7 @@ class MotorTestWindow(QWidget):
         if not self.estimate.text() and steps is not None and upper is not None:
             self._update_test_labels()
         self.stall_panel.tick()
+        self.homing_panel.tick()
 
     def closeEvent(self, event):
         self.bench.disconnect()

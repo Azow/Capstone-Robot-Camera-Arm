@@ -11,14 +11,14 @@ import copy
 import math
 import os
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 
-from arm_config import WIDE_STEPS
+from arm_config import WIDE_STEPS, ConfigError, _check_blind
 from arm_bridge import protocol as p
 from arm_bridge.bridge import ArmBridge
 from arm_bridge.link import LinkError
 
-from arm_bench import profile, results, stall
+from arm_bench import homing_tune, profile, results, stall
 
 BOARD_MAX_RATE = 40000      # steps/s, the firmware's kMaxRate until HELLO says otherwise
 MAX_TEST_RATE = 38000       # steps/s; headroom for rounding to whole steps per segment
@@ -88,6 +88,11 @@ class Bench:
         self.seek_result = None   # the latest seek's row (stall.FIELDS)
         self._disable_pending = False
         self.stale = set()        # joints switched off on their own: position unknown
+        self.tune_run = None      # the Homing tab's latest run (homing_tune.Run)
+        self.tune_runs = []       # its recent runs, newest last, for overlaying
+        self.sgt_search = None    # Auto sgt in progress (homing_tune.SgtSearch)
+        self.sgt_joint = None     # (joint index, overrides) for it
+        self.sgt_result = None    # (joint index, sgt or None) when one finishes
 
     # ----- connection --------------------------------------------------------
 
@@ -139,6 +144,7 @@ class Bench:
                     self.log('E-STOP: stopped, all drivers disabled')
                 else:
                     self.log('E-STOP: stopped, but DISABLE failed: switch motor power off')
+        self._poll_tune()
         if self.test_running and self.bridge.run is None:
             self.test_running = False
             if self.bridge.message != TEST_DONE:
@@ -201,7 +207,8 @@ class Bench:
     @property
     def moving(self):
         return (self.seek is not None or self.bridge.run is not None
-                or self.board.get('state') in (p.RUNNING, p.STOPPING))
+                or self.sgt_search is not None
+                or self.board.get('state') in (p.RUNNING, p.STOPPING, p.HOMING))
 
     def enable_all(self):
         """DRIVERS (configure + check every driver), then ENABLE. Returns (ok, report), where
@@ -269,6 +276,7 @@ class Bench:
         return True, '; '.join([message] + notes)
 
     def stop(self):
+        self.sgt_search = None
         if not self.connected:
             return
         if self.seek is not None:
@@ -557,6 +565,153 @@ class Bench:
         else:
             stall.append(self.stall_path, row)
             self.log(f'Stall seek: {row["result"]} after {steps} steps')
+
+    # ----- Homing tab: HOME TRACE, SGSCAN, Auto sgt (homing_tune.py) ---------
+
+    def homing_joints(self):
+        """Indices of the joints with a `homing:` block that the board can home."""
+        return [i for i, j in enumerate(self.config.joints)
+                if j.homing and j.name in self.bridge.homeable]
+
+    def tuned_joint(self, joint_index, overrides=None):
+        """The joint with its homing values replaced by `overrides` (arm.yaml names). Raises
+        ValueError if they can't work."""
+        j = self.config.joints[joint_index]
+        if j.homing is None:
+            raise ValueError(f'{j.name} has no homing: block in arm.yaml')
+        try:
+            tuned = replace(j, homing=replace(j.homing, **(overrides or {})))
+            _check_blind(tuned)
+        except (TypeError, ConfigError) as e:
+            raise ValueError(str(e))
+        return tuned
+
+    def _can_tune(self, joint_index):
+        if not self.connected:
+            return 'Not connected'
+        if self.moving:
+            return 'Not while moving'
+        if not self.joint_on(joint_index):
+            return f'{self.config.joints[joint_index].name} is not powered'
+        return None
+
+    def _send_homing(self, tuned):
+        for command, args in (('HOMECFG', tuned.homecfg_args()),
+                              ('HOMESG', tuned.homesg_args())):
+            self.log(f'> {command} {" ".join(str(a) for a in args)}')
+            reply = self._request(command, *args)
+            if reply is None or not reply.ok:
+                return f'{command} refused: {reply.code} {reply.message}' if reply else \
+                    'No connection'
+        return None
+
+    def _start_run(self, run):
+        self.tune_run = run
+        self.tune_runs = (self.tune_runs + [run])[-homing_tune.KEEP_RUNS:]
+        self.bridge.sg_events = run.events
+
+    def home_trace(self, joint_index, overrides=None):
+        """HOME <joint> TRACE with arm.yaml's homing values, some replaced by `overrides`
+        (they stay on the board until reset_homing or a reconnect)."""
+        why = self._can_tune(joint_index)
+        if why:
+            return False, why
+        try:
+            tuned = self.tuned_joint(joint_index, overrides)
+        except ValueError as e:
+            return False, str(e)
+        why = self._send_homing(tuned)
+        if why:
+            return False, why
+        run = homing_tune.Run(tuned.name, 'home', tuned.homing.direction,
+                              settings=asdict(tuned.homing))
+        self._start_run(run)
+        ok, message = self.bridge.home(tuned.name, trace=True)
+        if not ok:
+            self.bridge.sg_events = None
+            self.tune_runs.pop()
+            self.tune_run = None
+        return ok, message
+
+    def reset_homing(self, joint_index):
+        """Send arm.yaml's own homing values again (after trying others)."""
+        if not self.connected:
+            return False, 'Not connected'
+        why = self._send_homing(self.config.joints[joint_index])
+        return (False, why) if why else (True, 'arm.yaml homing values sent')
+
+    def sg_scan(self, joint_index, steps, overrides=None, stop=True):
+        """SGSCAN (bench build): move `steps` (signed) at the homing speed, streaming
+        StallGuard readings, with the sgt/current in `overrides` (or arm.yaml's). Stops at a
+        stall if `stop`."""
+        why = self._can_tune(joint_index) if self.sgt_search is None else None
+        if why:
+            return False, why
+        try:
+            tuned = self.tuned_joint(joint_index, overrides)
+        except ValueError as e:
+            return False, str(e)
+        name, h = tuned.name, tuned.homing
+        rate = max(1, round(h.speed * abs(tuned.steps_per_unit)))
+        accel = max(1, round(h.accel * abs(tuned.steps_per_unit)))
+        args = (name, int(steps), rate, accel, h.current_ma, h.sgt, int(stop))
+        self.log(f'> SGSCAN {" ".join(str(a) for a in args)}')
+        reply = self._request('SGSCAN', *args)
+        if reply is None or not reply.ok:
+            if reply is not None and reply.code == p.BAD_CMD:
+                return False, 'No SGSCAN: flash the bench build (BENCH_TESTS 1)'
+            return False, f'SGSCAN refused: {reply.code} {reply.message}' if reply else \
+                'No connection'
+        self._start_run(homing_tune.Run(name, 'scan', 1 if steps > 0 else -1,
+                                        settings=asdict(h)))
+        self.bridge.message = f'Scanning {name}'
+        return True, 'OK'
+
+    def start_auto_sgt(self, joint_index, distance_steps, overrides=None):
+        """Auto sgt (TMC5160 joints): scan away and back at each sgt of a binary search (see
+        homing_tune.SgtSearch). The joint ends where it started."""
+        why = self._can_tune(joint_index)
+        if why:
+            return False, why
+        j = self.config.joints[joint_index]
+        if j.homing is None or j.drivers[0].type != 'TMC5160':
+            return False, 'Auto sgt is for TMC5160 joints (a TMC2209 reading ignores SGTHRS)'
+        self.sgt_search = homing_tune.SgtSearch(j.homing.direction, int(distance_steps))
+        self.sgt_joint = (joint_index, dict(overrides or {}))
+        return self._next_sgt_scan()
+
+    def _next_sgt_scan(self):
+        steps, sgt = self.sgt_search.next_scan()
+        joint_index, overrides = self.sgt_joint
+        ok, message = self.sg_scan(joint_index, steps, dict(overrides, sgt=sgt))
+        if not ok:
+            self.sgt_search = None
+            self.log(f'Auto sgt stopped: {message}')
+        return ok, message
+
+    def _poll_tune(self):
+        run = self.tune_run
+        if run is None or run.finished:
+            return
+        run.take()
+        if not run.finished:
+            return
+        self.bridge.sg_events = None
+        search = self.sgt_search
+        if search is None:
+            return
+        if run.result.name != p.SCANNED:
+            self.sgt_search = None
+            self.log('Auto sgt stopped')
+            return
+        search.scanned(run)
+        if search.done:
+            self.sgt_search = None
+            self.sgt_result = (self.sgt_joint[0], search.best)
+            self.log(f'Auto sgt: {search.why}')
+            self.bridge.message = f'Auto sgt: {search.why}'
+        else:
+            self._next_sgt_scan()
 
     # ----- console -----------------------------------------------------------
 

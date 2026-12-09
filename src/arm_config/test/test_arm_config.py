@@ -69,7 +69,13 @@ def test_driver_table_order():
     out = lines(cfg)
     assert out[1] == '- DRIVER Z1 Z 6 5160 0 2000 16'
     assert out[7] == '- COMMIT 7'
-    assert out[-1] == '- LIMITS FOCUS 0 4800 3126'
+    assert out[13] == '- LIMITS FOCUS 0 4800 3126'
+    assert out[14:] == ['- HOMECFG Z 1 3200 8000 40000 64000 36000 400 0 1600',
+                        '- HOMESG Z 0 1600 40 3 2 16 3 40',
+                        '- HOMECFG R -1 3200 8000 40000 36000 0 400 2400 1600',
+                        '- HOMESG R 0 1100 40 3 2 16 3 40',
+                        '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
+                        '- HOMESG FOCUS 30 180 40 2 2 8 3 28']
 
 
 def test_steps_per_unit_override(raw, monkeypatch):
@@ -161,4 +167,77 @@ def test_jog_section_needs_positive_values(raw):
 def test_old_jog_velocity_is_refused(raw):
     raw['joints']['THETA']['jog_velocity'] = 0.5
     with pytest.raises(ConfigError, match='THETA: jog_velocity is gone'):
+        _parse(raw)
+
+
+# ----- homing (D-38) -----------------------------------------------------------------------
+
+def test_homing_blocks_turn_into_homecfg_and_homesg_steps():
+    cfg = load(CONFIG)
+    z, r, focus = cfg.joint('Z'), cfg.joint('R'), cfg.joint('FOCUS')
+    assert cfg.joint('THETA').homing is None and cfg.joint('THETA').homecfg_args() is None
+    assert cfg.joint('THETA').homesg_args() is None
+    # 80000 steps/m: 0.04 m/s = 3200 steps/s, 0.1 m/s = 8000, 0.5 m/s^2 = 40000, 5 mm = 400.
+    assert z.homecfg_args() == ('Z', 1, 3200, 8000, 40000, 64000, z.to_steps(z.homing.stop_at),
+                                400, 0, 1600)
+    # drop 0.4 = 40 %, max_spread 0.5 mm = 40 steps.
+    assert z.homesg_args() == ('Z', z.homing.sgt, z.homing.current_ma, 40, 3, 2, 16, 3, 40)
+    assert r.homing.direction == -1 and r.homing.end == pytest.approx(0.005)
+    assert r.homecfg_args()[6] == 0 and r.homecfg_args()[8] == 2400   # stop at step 0
+    assert focus.homing.sgt == 30 and focus.homesg_args()[1] == 30    # a TMC2209's SGTHRS
+    text = '\n'.join(lines(cfg))
+    assert '- HOMECFG Z 1 3200 8000 40000' in text and '- HOMESG FOCUS 30 180' in text
+
+
+def test_blind_distance_grows_with_speed():
+    z = load(CONFIG).joint('Z')
+    assert 0 < z.blind_distance(0.02) < z.blind_distance(z.homing.speed) < z.homing.retouch
+    assert z.blind_distance(z.homing.fast_speed) > z.blind_distance(z.homing.speed)
+
+
+@pytest.mark.parametrize('change, message', [
+    ({'direction': 0}, 'direction must be'),
+    ({'speed': 0}, 'above 0'),
+    ({'sgt': 64}, 'sgt 64 is outside'),
+    ({'current_ma': 2100}, 'the run current'),
+    ({'stop_at': 0.4}, 'max limit is past the hard stop'),
+    ({'backoff': 0.9}, 'outside the limits'),
+    ({'touches': 6}, 'touches must be'),
+    ({'retouch': 0}, 'touches need a retouch'),
+    ({'retouch': 0.001}, 'retouch 0.001 is shorter'),
+    ({'drop': 0.95}, 'drop must be'),
+    ({'filter': 9}, 'filter 1..'),
+    ({'max_spread': -1}, "can't be negative"),
+    ({'speeed': 1}, 'unknown speeed'),
+])
+def test_bad_homing_is_refused(raw, change, message):
+    raw['joints']['Z']['homing'].update(change)
+    with pytest.raises(ConfigError, match=message):
+        _parse(raw)
+
+
+def test_short_clearance_is_refused(raw):
+    raw['joints']['R']['homing']['clearance'] = 0.001
+    with pytest.raises(ConfigError, match='clearance 0.001 is shorter'):
+        _parse(raw)
+
+
+def test_homing_is_missing_a_key(raw):
+    del raw['joints']['R']['homing']['sgt']
+    with pytest.raises(ConfigError, match='R: homing: missing sgt'):
+        _parse(raw)
+
+
+def test_focus_sgthrs_range(raw):
+    raw['joints']['FOCUS']['homing']['sgt'] = 300
+    with pytest.raises(ConfigError, match='outside 0..255 for a TMC2209'):
+        _parse(raw)
+
+
+def test_stall_homing_needs_tmc5160s_or_one_tmc2209(raw):
+    raw['joints']['Z']['drivers'][1]['type'] = 'TMC2209'
+    for drv in raw['joints']['Z']['drivers']:
+        drv['run_current_ma'] = 1600
+    raw['joints']['Z']['homing']['current_ma'] = 1000
+    with pytest.raises(ConfigError, match='needs TMC5160 drivers or a single TMC2209'):
         _parse(raw)

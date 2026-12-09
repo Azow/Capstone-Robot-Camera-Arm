@@ -7,8 +7,10 @@ Design decisions are in [`../docs/control_system_decisions.md`](../docs/control_
 **Status: protocol v1 and the step generator (build step 4), untested on hardware.** The
 board speaks the serial protocol (decisions doc, section 4) that `arm_bridge` uses, queues
 timed segments, and steps every joint from a 50 kHz timer interrupt. The bring-up commands
-(`INFO`, `DRIVERS`, `ENDSTOPS`, `SPIN`) are still there for testing by hand. Homing (step 5)
-is not written yet: `HOME` answers `NOT_IMPLEMENTED`; use `SETPOS` on the bench.
+(`INFO`, `DRIVERS`, `ENDSTOPS`, `SPIN`) are still there for testing by hand. Homing (step 5):
+the v3 sketch homes Z, R and Focus by StallGuard into their hard stops (`HOMECFG`, `HOMESG`,
+`HOME <joint>`, D-38 / D-36; see "Stall homing" below), untested on the arm. The other joints: `SETPOS`
+("Set home here"). The v2 sketch can't home.
 
 ## Two sketches: v2 and v3
 
@@ -21,14 +23,16 @@ is not written yet: `HOME` answers `NOT_IMPLEMENTED`; use `SETPOS` on the bench.
 to v3. The v3 sketch:
 
 - keeps every driver disabled, and answers `NOT_CONFIGURED` to `LIMITS`, `ENABLE`, `HOME`,
-  `SETPOS`, `SEG`, `GO`, `DRIVERS`, `SPIN` and `STALLSEEK`, until a table is committed.
+  `HOMECFG`, `HOMESG`, `SETPOS`, `SEG`, `GO`, `DRIVERS`, `SPIN`, `STALLSEEK` and `SGSCAN`,
+  until a table is committed.
   `HELLO`, `STATUS`, `PING`, `INFO`, `ENDSTOPS` (by `STOP_n` until then), `STOP`, `CLEAR` and
   `DISABLE` always work;
 - fixes the table at the first `COMMIT` until reset. Re-sending the same table (a bridge
   restart) is OK; a different one answers `BAD_STATE`: **reset the board after changing
   anything in arm.yaml's `drivers`, `microsteps` or currents**;
 - reports its caps in `HELLO` (`max_rate`, `max_spin_rate`, `watchdog_ms`, `min_seg_us`,
-  `max_seg_us`, `min_stall_ma`, `configured`, `joints`), so the PC keeps no copy of them.
+  `max_seg_us`, `min_stall_ma`, `configured`, `homing`, `joints`), so the PC keeps no copy
+  of them. `homing=stall` tells `arm_bridge` to send each joint's `HOMECFG` and `HOMESG`.
 
 To drive the v3 board by hand, paste the output of
 `ros2 run arm_config arm_config_board_lines` into the serial terminal first.
@@ -45,13 +49,61 @@ To drive the v3 board by hand, paste the output of
 8. Kill and restart it: it reconnects without a reset.
 9. Reset the board: the bridge configures it again.
 
+### Stall homing (Z, R and Focus, D-38 / D-36)
+
+The settings are each joint's `homing:` block in arm.yaml (its header explains every key);
+arm_bridge sends them as `HOMECFG` (the moves) and `HOMESG` (the detector); print them with
+`ros2 run arm_config arm_config_board_lines`. `HOME Z` / `HOME R` / `HOME FOCUS` (or the
+editor's Home ▾ menu):
+
+1. clearance away from the stop, if set (R and Focus may start against theirs);
+2. **fast search** toward the stop at `fast_speed` until a stall (at most `search`);
+3. `touches` × (retreat `retouch`, approach at `speed`), each stopping at a stall;
+4. position = `stop_at` at the median touch; touches spread over `max_spread` = fail;
+5. back off `backoff`.
+
+A **stall** is a drop: every approach learns the free-running StallGuard reading first
+(`learn` readings, once at speed + 60 ms), then stops when the average of `filter` readings
+sits below baseline − max(`drop` × baseline, 4 σ) for `confirm` averages. Backstops: a 0
+reading or the stall flag (TMC5160), the DIAG pin (TMC2209). `sgt` just places the
+free-running reading mid-range (TMC5160 SGT; for Focus's TMC2209 it is SGTHRS, the DIAG
+backstop level, 2 × SGTHRS).
+
+Ends with `! HOMED joint pos searched touches spread hard base noise` or
+`! FAULT code=HOME_FAILED joint reason=no_stall|spread|low_baseline|no_answer|diag_high ...`.
+`STOP` aborts it. `HOME <joint> TRACE` also streams `! SG` (each reading) and `! TOUCH`
+(each stop). Z and R read StallGuard over SPI, so their DIAG jumpers stay **off**; Focus
+reads it over UART and needs Driver2's DIAG jumper **fitted** (STOP_2).
+
+**Tune it with arm_bench's Homing tab** (`ros2 run arm_bench motor_test`, bench build):
+
+1. Power only the joint (it may start anywhere). **R first** (no gravity), then Focus, then Z
+   once its top stop is measured and `stop_at` (and the soft `max` below it) are set.
+2. TMC5160 (Z, R): **Auto sgt** (scans away and back, binary search for a free-running
+   reading of 300..500). Put it in the `sgt` box.
+3. **Home (trace)**. The plot lines every pass up at its stopping point: the reading should
+   sit flat, then fall well under the dashed threshold just before 0, and the touches should
+   land on each other. Watch for:
+   - stops before the real stop, "homed" anyway: a wrong home! (`drop` too shallow, or
+     `learn`/`filter` too short for the noise; the touch spread usually shows it);
+   - "caught by the backstop" in the result: the drop came late (lower `drop`, `filter` or
+     `confirm`, or slow `speed`);
+   - `low_baseline`: raise `sgt` (TMC5160);
+   - `diag_high` (Focus): DIAG jumper missing, or SGTHRS so high DIAG is already set.
+4. The tab suggests `drop`, `max_spread` and (Focus) `sgt`; try them from the boxes, then
+   copy what works into arm.yaml by hand. Repeat from a few starting points: `pos=` should
+   repeat to a step or two.
+
+Scans (**Scan toward/away**) are bench-build `SGSCAN` moves that just stream readings, for
+the free-running level (e.g. Z going down vs up).
+
 ## Bench build and run build
 
 `#define BENCH_TESTS` near the top of the sketch (Settings) picks which firmware you flash:
 
 - `1`, the **bench build**: everything plus the bench test commands: `STALLSEEK` (the focus
   stall test that arm_bench's motor_test window runs; it can drive a motor into a hard stop
-  on purpose) and single-joint power (`ENABLE THETA`, `DISABLE Z YAW`, and `power=` in
+  on purpose), `SGSCAN` (the Homing tab's StallGuard scans) and single-joint power (`ENABLE THETA`, `DISABLE Z YAW`, and `power=` in
   `STATUS`) so a test powers only the motor under test. The run build leaves them out.
 - `0`, the **run build**: for running paths on the arm.
 
@@ -162,8 +214,9 @@ One per line, not case-sensitive. A leading number is a sequence number, echoed 
 reply; leave it out when typing (the reply then starts with `-`). Every request gets exactly
 one reply line, `<seq> OK q=<free slots> ...` or `<seq> ERR <CODE> q=<free slots> ...`.
 
-The protocol commands (`HELLO`, `LIMITS`, `ENABLE`, `DISABLE`, `SETPOS`, `SEG`, `GO`, `END`,
-`STOP`, `STATUS`, `CLEAR`, `PING`) are specified in section 4 of the decisions doc.
+The protocol commands (`HELLO`, `LIMITS`, `ENABLE`, `DISABLE`, `HOMECFG`, `HOME`, `SETPOS`,
+`SEG`, `GO`, `END`, `STOP`, `STATUS`, `CLEAR`, `PING`) are specified in section 4 of the
+decisions doc.
 Bring-up commands, only while IDLE:
 
 | Command | What it does |
