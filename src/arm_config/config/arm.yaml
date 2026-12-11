@@ -136,9 +136,9 @@ joints:
     # measured.
     homing:
       direction: 1
-      fast_speed: 0.1
+      fast_speed: 0.06           # was 0.1: Z stalled (vibrated in place) at 1600 mA
       speed: 0.04
-      accel: 0.5
+      accel: 0.3                 # was 0.5, above Z's max_accel
       search: 0.8                # the whole range (-0.3..0.45) and a little more
       stop_at: 0.45              # MEASURE
       backoff: 0.005
@@ -150,7 +150,7 @@ joints:
       filter: 3
       confirm: 2
       sgt: 0                     # GUESS: tune for a baseline of ~300-500
-      current_ma: 1600           # GUESS: enough to lift the arm
+      current_ma: 2000           # = run current; 1600 could not lift it at speed
   R:
     # Lin Engineering X5718-077-20 NEMA 23, 467 oz-in, 2.0 A rated, 2.3 ohm, bipolar 4-lead.
     # 1500 mA = 75% of rated. Same belt GUESS as Z. Rests fully retracted (D-27).
@@ -219,7 +219,7 @@ joints:
     microsteps: 16
     transmission: {motor_teeth: 16, joint_teeth: 120}
     drivers:
-      - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1100, invert_dir: false}
+      - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1500, invert_dir: false}
   FOCUS:
     # Lens focus ring, rad; 0 = the infinity stop, + toward close focus (lens.yaml).
     # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A
