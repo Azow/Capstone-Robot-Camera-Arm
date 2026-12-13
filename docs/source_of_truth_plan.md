@@ -1,7 +1,8 @@
 # Plan: one source of truth for arm hardware config
 
-Status: **Phases 1–3 and 5 done, Phase 4 code done (hardware check pending) (2026-11-22); Phase 6 to do.** Written 2026-11-20 as a handoff for whoever (human or agent)
-carries it out. Each phase below is meant to be one PR, done in order.
+Status: **Done.** Phases 1–5 built 2026-11-22; the Phase 4 firmware proven on the arm and
+the v2 sketch removed 2026-12-11; Phase 6 (docs) done 2026-12-11. Written 2026-11-20 as a
+handoff for whoever (human or agent) carries it out. Each phase below is meant to be one PR, done in order.
 
 ## 1. Goal
 
@@ -326,7 +327,11 @@ As built:
   `test/` as a fixture for this). Only type, limits and velocity may differ.
 - Do not touch `src/arm_description` (v1) or the SolidWorks export folder.
 
-### Phase 4: protocol v3, so the board gets its config at connect — CODE DONE 2026-11-22, hardware check pending
+### Phase 4: protocol v3, so the board gets its config at connect — DONE (code 2026-11-22, proven on the arm by 2026-12-11)
+
+2026-12-11: with v3 proven, the v2 sketch `firmware/arm_firmware/` was deleted and
+`arm_bridge`, the fake board and the tests dropped protocol v2 (`SUPPORTED_PROTOCOLS = (3,)`,
+no `--proto 2`, no `V2_CAPS`). The notes below describe the state before that.
 
 As built (the user's call: a NEW sketch, not an edit of the working one):
 - `firmware/arm_firmware/` (v2, driver table compiled in) is **unchanged**. The v3 work is in
@@ -433,7 +438,11 @@ As built:
 - Acceptance: `grep -rn "'/camera_path\|'/arm/" src --include=*.py` only hits `topics.py`
   (and tests, if any).
 
-### Phase 6: docs and comments
+### Phase 6: docs and comments — DONE 2026-12-11
+
+As built: the decision is D-39 (D-38 was already taken by Z/R stall homing). New READMEs:
+`src/arm_config/README.md` and `src/arm_teleop/README.md`.
+
 
 - `docs/control_system_decisions.md`:
   - add **D-38: one source of truth for hardware config** (`arm_config`; URDF limits from the

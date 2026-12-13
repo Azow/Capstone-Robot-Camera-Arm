@@ -27,7 +27,7 @@ ros2_control or MoveIt.
 | `ik_numeric.py` | A slow numerical solver that knows nothing about the layout. Only the tests use it, as a cross-check. |
 | `lens.py` | Lens focus model: camera-to-focus-point distance -> focus ring angle, from `arm_config`'s `config/lens.yaml`. |
 | `ik_node.py` | ROS node: PathTable in, JointState (for RViz) and PathIkStatus (for the editor) out. |
-| `launch/preview.launch.py` | Editor + arm + IK + camera view + RViz. |
+| `launch/preview.launch.py` | The start-up window, the editor, the IK, the camera view and RViz, and with an arm also arm_bridge and arm_teleop. |
 
 The math files have no ROS imports, so the tests run with plain pytest.
 
@@ -37,7 +37,15 @@ The math files have no ROS imports, so the tests run with plain pytest.
                               +--PathIkStatus on /camera_path/ik_status--> path_panel (IK column)
  path_panel --SetBool on /camera_path/set_playing, UInt32 on /camera_path/seek, `speed` parameter--> ik_node
  ik_node --PlaybackState on /camera_path/playback--> path_panel (play controls)
+ ik_node --JointTrajectory on /camera_path/trajectory--> arm_bridge (Run on arm)
+ ik_node --Marker on /camera_path/focus_label--> RViz
 ```
+
+With an arm, `preview.launch.py` remaps the JointState to `/preview/joint_states`,
+the see-through ghost. The board's own position is on `/joint_states`.
+
+All topic and service names come from the `camera_path_topics` module
+(`camera_path_interfaces`), so nothing here is hard-coded.
 
 ## Build and run
 
@@ -49,7 +57,23 @@ source install/setup.bash
 ros2 launch camera_path_ik preview.launch.py
 ```
 
-This opens the editor table and RViz with the arm. Load or type a path, then press
+With no arguments, a start-up window asks which arm to use and which editor tab to
+open first (the choices are remembered in `~/.config/camera_path/startup.json`):
+
+- **Simulator only**: RViz and the editor. Nothing is sent to a board.
+- **Simulated arm**: arm_bridge with the Python fake board, on `/tmp/fake_octopus`.
+  Run on arm and the controller work as they would on the real arm.
+- **Real arm**: arm_bridge on a serial port (the **Port** box, default `/dev/octopus`).
+
+Cancel stops the launch. An advanced section in the window sets `sample_period`,
+`arrow_every` and `free_spin`. With an arm, the controller nodes start too: arm_teleop
+and the Xbox reader (see `src/arm_teleop`). Jogging is set up in the editor's
+Controller tab.
+
+The arm options also need `arm_bridge`, `arm_teleop`, `arm_config` and
+`arm_description_v2` built and sourced.
+
+This opens the editor table and RViz. Load or type a path, then press
 **Play** at the bottom of the editor: the arm plays along it once and stops at
 the end (Play again starts over). **Pause** holds the arm where it is. The
 **Speed** dropdown next to it changes the speed without restarting, and the
@@ -60,15 +84,22 @@ pillar, watching it); load it with the editor's **Load...** button. The **Camera
 shows the scene from the arm's camera: if the IK is right, the red focus sphere
 stays in the middle of it.
 
-Optional launch arguments:
+Launch arguments (any `arm:=` skips the start-up window, for scripts):
 
+- `arm:=ask`: `ask` (the default) shows the start-up window. `none` is simulator only,
+  `fake` the simulated arm, `serial` the real arm.
+- `port:=/dev/octopus`: serial port of the board, for `arm:=serial`.
+- `tab:=planner`: editor tab to open first, `planner` (default) or `controller`. With
+  the start-up window, the tab is chosen there.
 - `sample_period:=0.01`: seconds between dense points; the editor and IK use the same
   value (default 0.02). Smaller is smoother but solves more points. It doesn't change
   how long the path takes.
 - `arrow_every:=1`: how often the editor draws an aim arrow (default every 5th point).
-- `free_spin:=true`: ignore the URDF's Theta and Yaw limits, so they can spin
+- `free_spin:=true`: ignore the Theta and Yaw limits in `arm.yaml`, so they can spin
   freely, any number of turns. Off by default: the arm keeps every URDF joint
   limit. The other joints always keep their limits.
+
+For example: `ros2 launch camera_path_ik preview.launch.py arm:=fake tab:=controller`.
 
 The arm is `arm_description_v2`'s `camera_arm_v2.urdf.xacro`, rendered with joint
 types and limits from `arm_config`'s `arm.yaml`. `describe_arm` prints what the solver
@@ -128,6 +159,8 @@ cd ~/capstone_ws/src/camera_path_ik && python3 -m pytest test
 
 - `test_arm_model.py`: the measured model reproduces the URDF forward kinematics;
   measured numbers on a small hand-checkable test arm; each broken layout is rejected.
+- `test_lens.py`: the shipped lens config loads; the ideal and table models; the sensor
+  offset; bad configs are refused.
 - `test_ik.py`: round trips (random pose -> camera point -> IK -> same camera
   point and aim) on three arms; smooth joint motion along a path; the singular
   cases; every unreachable reason; stopping at a joint limit instead of spinning
@@ -241,13 +274,15 @@ at about 0.3 ms per point.
 
 ## Known limits / next steps
 
-- No timing: `time_from_start`, velocity and acceleration limits. The URDF has
-  placeholder `effort="10"` / `velocity="1"` on every joint, and the Z limits are
-  placeholders too; real limits are needed before timing.
+- Timing: each trajectory point has a `time_from_start` from the path's timing and
+  `speed`. The IK does not check joint velocity or acceleration against `max_velocity`
+  and `max_accel` in `arm.yaml`. The URDF's `effort` is a placeholder (`effort="10"`,
+  not modelled), and the Z limits are guesses until measured.
 - Joint limits are the only constraint. No collision checking (e.g. the pillar).
-- Playback publishes `/joint_states` directly. The next step toward hardware is
-  sending a `JointTrajectory` to ros2_control's `joint_trajectory_controller`
-  (mock hardware first).
+- Playback publishes `/joint_states` for RViz. The solved path also goes out as a
+  `JointTrajectory` on `/camera_path/trajectory` (whenever the path is solved or
+  `speed` changes), which arm_bridge runs on the real arm (Run on arm). This is not
+  a ros2_control controller.
 - When a point is unreachable, nothing after it is solved, even if later points
   are fine.
 - With `free_spin:=false`, Theta and Yaw are limited to +-3.14 rad, so the

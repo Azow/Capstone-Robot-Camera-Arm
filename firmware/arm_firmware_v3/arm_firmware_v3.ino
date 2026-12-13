@@ -5,7 +5,7 @@
 // comes from arm_config's arm.yaml: arm_bridge sends it with DRIVER/COMMIT when it connects,
 // then LIMITS. Until a table is committed every driver stays disabled and motion and bring-up
 // commands answer NOT_CONFIGURED. Pin maps, sense resistors and timing stay here.
-// ../arm_firmware is the protocol v2 sketch with the table compiled in.
+// (The protocol v2 sketch, ../arm_firmware with the table compiled in, was removed 2026-12-11.)
 //
 // Takes protocol lines over USB serial, queues timed move segments, and steps every joint
 // from a 50 kHz timer interrupt. Design decisions and the serial protocol (section 4):
@@ -57,7 +57,7 @@
 // Decisions D-10, D-12, D-16, D-35. The motors, currents and microsteps are in
 // src/arm_config/config/arm.yaml, not here.
 
-const char* const kFirmwareVersion = "0.8";
+const char* const kFirmwareVersion = "0.9";
 
 // Which firmware this is:
 //   1 = bench build: everything below plus the bench test commands (STALLSEEK, the focus stall
@@ -96,6 +96,9 @@ const char* const kJointNames[kJointCount] = {"THETA", "Z", "R", "YAW", "PITCH",
 //   - FOCUS has no optical switch: its slot keeps the DIAG jumper so its STOP_n reads the
 //     driver's stall output (D-36). Moving FOCUS to another slot in arm.yaml also means moving
 //     that jumper on the board. Remove the DIAG jumper on every other slot.
+//   - THETA, YAW and PITCH home to optical gates (D-40) wired to their first slot's DIAG
+//     connector (THETA DIAG7, YAW DIAG3, PITCH DIAG2): with the jumper fitted the driver's
+//     DIAG output would fight the gate.
 //   - Drivers on one joint always get the same steps and must have the same current and
 //     microsteps (D-12). Every motor is 1.8 deg; hold current is half the run current
 //     (TMCStepper's default hold multiplier).
@@ -216,7 +219,7 @@ struct FastPin {
   uint32_t bit;
 };
 
-// ----- Homing (D-38, D-36): StallGuard into a hard stop -----
+// ----- Homing (D-38, D-36): StallGuard into a hard stop; (D-40) to an optical gate -----
 const uint32_t kHomeSettleMs = 60;        // StallGuard ignored this long after reaching speed
 const uint32_t kUartSampleMs = 10;        // TMC2209: one StallGuard read over its UART ~6 ms
 const uint32_t kMaxHomeAccel = 1000000;   // steps/s^2
@@ -233,11 +236,15 @@ const uint8_t kMaxLearn = 64;
 enum HomeResult : uint8_t { kHomeMoving, kHomeArrived, kHomeStalled, kHomeNotFound, kHomeStopped };
 
 // A joint's homing settings, all in steps: HOMECFG (the moves) and HOMESG (the StallGuard
-// detection), sent by arm_bridge from arm_config's arm.yaml `homing:`.
+// detection) or HOMEGATE (an optical gate), sent by arm_bridge from arm_config's arm.yaml
+// `homing:`. For a gate, stop_pos is where the gate trips (gate_at), clearance the most the
+// flag can block it (flag_width).
 struct HomeConfig {
   bool set;           // HOMECFG received
-  bool sgSet;         // HOMESG received
-  int8_t dir;         // +1 / -1: the way to the hard stop
+  bool sgSet;         // HOMESG or HOMEGATE received (whichever came last decides `gate`)
+  bool gate;          // HOMEGATE: home to the optical gate on the joint's STOP_n
+  uint8_t blocked;    // gate: the pin's level (0/1) while the flag blocks the gate
+  int8_t dir;         // +1 / -1: the way to the hard stop (or to the gate)
   uint32_t rate;      // the touches, steps/s
   uint32_t fastRate;  // the first search (finds the stop roughly)
   uint32_t accel;     // steps/s^2
@@ -275,7 +282,7 @@ struct SgTrack {
 // One single-joint move of the homing sequence, stepped by Motion::tick() while HOMING.
 // The main loop fills it in while `result` is not kHomeMoving, then sets kHomeMoving; from
 // then on only the interrupt writes it, apart from `stall` (the main loop saw a stall) and
-// `diagArmed` (the main loop starts watching the TMC2209's DIAG pin).
+// `diagArmed` (the main loop starts watching a pin: the TMC2209's DIAG, or a gate).
 struct HomeMove {
   int joint = 0;
   int8_t dir = 1;
@@ -285,11 +292,14 @@ struct HomeMove {
   uint64_t target = 0;    // top speed, 1/2^32 steps per tick
   uint64_t accel = 0;     // speed change per tick, same units
   FastPin diag = {};
+  bool diagLevel = true;  // the pin level that ends the move
+  bool diagSoft = false;  // true (gates): note the position and slow down; false: stop at once
   volatile int32_t done = 0;
   volatile bool atSpeed = false;
   volatile bool stall = false;
   volatile bool diagArmed = false;
-  volatile bool hard = false;  // ended by the DIAG pin
+  volatile bool hard = false;  // ended by the DIAG pin (or the gate)
+  volatile int32_t tripPos = 0;  // diagSoft: the joint's position when the pin tripped
   volatile bool stop = false;  // STOP arrived while HOMING (set by tick())
   volatile uint8_t result = kHomeArrived;
   // Interrupt only.
@@ -372,9 +382,13 @@ class Motion {
   bool homeStopRequested() const { return home_.stop; }
   void homeStall() { home_.stall = true; }  // a stall seen: stop the move at once
   bool homeHard() const { return home_.hard; }  // the last move was ended by DIAG
-  // TMC2209 homing: from now on the interrupt ends the move when `pin` goes high.
-  void armDiag(FastPin pin) {
+  int32_t homeTripPos() const { return home_.tripPos; }  // where the gate tripped
+  // From now on the interrupt ends the move when `pin` reads `level`: at once (TMC2209 DIAG,
+  // level high), or soft (gates): note the position in tripPos and slow down to a stop.
+  void armDiag(FastPin pin, bool level = true, bool soft = false) {
     home_.diag = pin;
+    home_.diagLevel = level;
+    home_.diagSoft = soft;
     barrier();
     home_.diagArmed = true;
   }
@@ -452,6 +466,7 @@ class Protocol {
   void cmdHome(const char* seq, int argc, char** argv);
   void cmdHomecfg(const char* seq, int argc, char** argv);
   void cmdHomesg(const char* seq, int argc, char** argv);
+  void cmdHomegate(const char* seq, int argc, char** argv);
 #if BENCH_TESTS
   void cmdSgscan(const char* seq, int argc, char** argv);
 #endif
@@ -477,7 +492,10 @@ class Protocol {
   State visibleState() const;
 
   // Homing (D-38, D-36).
-  enum class HomeStep : uint8_t { kNone, kClear, kFast, kRetreat, kTouch, kBackoff, kScan };
+  enum class HomeStep : uint8_t {
+    kNone, kClear, kFast, kRetreat, kTouch, kBackoff, kScan,
+    kCheck, kReturn  // gates only: the polarity check after the first trip, and back
+  };
   bool checkSg(const char* seq, int joint, int32_t sgt, int32_t current);
   bool checkHomeDrivers(const char* seq, int joint);
   void beginHome(int joint);
@@ -492,6 +510,11 @@ class Protocol {
   void finishHoming(uint8_t result);
   void finishScan(bool stalled);
   void stallSettings(bool on);
+  // Gate homing (D-40).
+  FastPin gatePin() const;
+  bool gateBlocked() const;
+  void startGateSearch(int8_t dir, int32_t steps, uint32_t rate, bool blocked);
+  void pollGate(uint8_t result);
 
   // A joint's position is known once it is homed (HOME) or declared (SETPOS). `homed` = all
   // known. `found_`: the joints whose position came from HOME, since it was last lost.
@@ -529,6 +552,9 @@ class Protocol {
   float lastNoise_ = -1;
   bool atSpeedSeen_ = false;
   bool backstopTrip_ = false;  // this approach was ended by the TMC5160 backstop
+  int32_t lastTrip_ = 0;       // gate: where the last search tripped it
+  bool gateChecked_ = false;   // gate: the clear stretch behind the gate was checked
+  int32_t checkMoved_ = 0;     // gate: how far that check went (kReturn comes back)
   uint32_t atSpeedMs_ = 0;
   int32_t lastSampleDone_ = 0;
   uint32_t lastSampleMs_ = 0;
@@ -941,7 +967,8 @@ void Motion::startHomeMove(int joint, int8_t dir, int32_t steps, bool toTarget, 
 // One tick of the homing move: speed up to `target`, then
 //   - toTarget: slow down for the last `rampSteps` steps and stop exactly at `total`;
 //   - search: stop at once on a stall (the main loop's StallGuard watch, or the TMC2209's
-//     DIAG pin once armed), or slow down to a stop after `total` steps (not found).
+//     DIAG pin once armed), or slow down to a stop after `total` steps (not found). A gate
+//     (armed soft) notes where it tripped and slows down: the gate's flag can be passed.
 // STOP slows either to a stop. Soft limits don't apply: the stop is past them.
 void Motion::homeTick() {
   HomeMove& m = home_;
@@ -952,10 +979,15 @@ void Motion::homeTick() {
     m.result = kHomeStalled;
     return;
   }
-  if (m.diagArmed && (m.diag.port->IDR & m.diag.bit)) {  // TMC2209 DIAG: a stall
-    m.hard = true;
-    m.result = kHomeStalled;
-    return;
+  if (m.diagArmed && !m.hard && ((m.diag.port->IDR & m.diag.bit) != 0) == m.diagLevel) {
+    m.hard = true;  // TMC2209 DIAG (a stall), or the gate
+    if (!m.diagSoft) {
+      m.result = kHomeStalled;
+      return;
+    }
+    m.tripPos = position_[m.joint];
+    m.slowing = true;
+    m.slowResult = kHomeStalled;
   }
   if (m.stop && !m.slowing) {
     m.slowing = true;
@@ -1233,7 +1265,7 @@ const Protocol::Command Protocol::kCommands[] = {
     {"STATUS", &Protocol::cmdStatus}, {"CLEAR", &Protocol::cmdClear},
     {"PING", &Protocol::cmdPing},     {"DRIVER", &Protocol::cmdDriver},
     {"COMMIT", &Protocol::cmdCommit}, {"HOMECFG", &Protocol::cmdHomecfg},
-    {"HOMESG", &Protocol::cmdHomesg},
+    {"HOMESG", &Protocol::cmdHomesg}, {"HOMEGATE", &Protocol::cmdHomegate},
 #if BENCH_TESTS
     {"SGSCAN", &Protocol::cmdSgscan},
 #endif
@@ -1381,11 +1413,11 @@ void Protocol::cmdHello(const char* seq, int, char**) {
   }
   pendingCount_ = 0;  // an uncommitted table; a committed one stays
   // The board's caps, so the PC doesn't keep its own copy of them.
-  // homing=stall: HOMECFG/HOME with StallGuard (D-38).
+  // homing=stall,gate: HOMECFG + HOMESG (StallGuard, D-38) or HOMEGATE (optical gate, D-40).
   char extra[240];
   int n = snprintf(extra, sizeof(extra),
                    "proto=%d fw=%s queue=%lu max_rate=%lu max_spin_rate=%ld watchdog_ms=%lu "
-                   "min_seg_us=%lu max_seg_us=%lu min_stall_ma=%ld configured=%d homing=stall "
+                   "min_seg_us=%lu max_seg_us=%lu min_stall_ma=%ld configured=%d homing=stall,gate "
                    "joints=",
                    kProtocolVersion, kFirmwareVersion, static_cast<unsigned long>(kQueueSize),
                    static_cast<unsigned long>(kMaxRate), kMaxSpinRate,
@@ -1665,7 +1697,8 @@ bool homingDriverType(int joint, DriverType* type) {
 
 // HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff> <clearance>
 //         <retouch>
-// The moves of a joint's homing, in steps. Forgotten at HELLO, like LIMITS.
+// The moves of a joint's homing, in steps. Forgotten at HELLO, like LIMITS. Either method:
+// HOMESG (stall) checks the drivers can stall-home; a gate works with any driver.
 void Protocol::cmdHomecfg(const char* seq, int argc, char** argv) {
   if (!needConfigured(seq) || !needState(seq, true, false, true)) {
     return;
@@ -1680,11 +1713,6 @@ void Protocol::cmdHomecfg(const char* seq, int argc, char** argv) {
   }
   int32_t dir = v[0], rate = v[1], fastRate = v[2], accel = v[3], search = v[4];
   int32_t backoff = v[6], clearance = v[7], retouch = v[8];
-  DriverType type;
-  if (!homingDriverType(joint, &type)) {
-    err(seq, "BAD_ARGS", "stall homing needs TMC5160 drivers or one TMC2209");
-    return;
-  }
   if ((dir != 1 && dir != -1) || rate <= 0 || rate > kMaxSpinRate || fastRate <= 0 ||
       fastRate > kMaxSpinRate || accel <= 0 || static_cast<uint32_t>(accel) > kMaxHomeAccel ||
       search <= 0 || backoff < 0 || clearance < 0 || retouch < 0) {
@@ -1772,6 +1800,37 @@ void Protocol::cmdHomesg(const char* seq, int argc, char** argv) {
   h.learn = static_cast<uint8_t>(learn);
   h.touches = static_cast<uint8_t>(touches);
   h.maxSpread = v[7];
+  h.gate = false;
+  h.sgSet = true;
+  ok(seq);
+}
+
+// HOMEGATE <joint> <blocked 0|1> <touches> <max_spread>
+// Home `joint` to the optical gate on its STOP_n pin instead of by StallGuard (D-40).
+// blocked: the pin's level while the flag blocks the gate (arm.yaml gate_blocked_reads, the
+// same for every gate). Forgotten at HELLO; a later HOMESG switches the joint back to stall.
+void Protocol::cmdHomegate(const char* seq, int argc, char** argv) {
+  if (!needConfigured(seq) || !needState(seq, true, false, true)) {
+    return;
+  }
+  int joint = argc == 4 ? parseJoint(argv[0]) : -1;
+  int32_t v[3];
+  if (joint < 0 || !parseInts(argv + 1, 3, v)) {
+    err(seq, "BAD_ARGS", "HOMEGATE <joint> <blocked 0|1> <touches> <max_spread>");
+    return;
+  }
+  if ((v[0] != 0 && v[0] != 1) || v[1] < 0 || v[1] > kMaxTouches || v[2] < 0) {
+    char message[64];
+    snprintf(message, sizeof(message), "blocked 0 or 1, touches 0..%u, max_spread >= 0",
+             kMaxTouches);
+    err(seq, "BAD_ARGS", message);
+    return;
+  }
+  HomeConfig& h = homeConfig_[joint];
+  h.blocked = static_cast<uint8_t>(v[0]);
+  h.touches = static_cast<uint8_t>(v[1]);
+  h.maxSpread = v[2];
+  h.gate = true;
   h.sgSet = true;
   ok(seq);
 }
@@ -1813,9 +1872,12 @@ void Protocol::beginHome(int joint) {
   touchDone_ = 0;
   hardCount_ = 0;
   failReason_ = nullptr;
+  gateChecked_ = false;
   searched_ = 0;
   lastBase_ = lastNoise_ = -1;
-  stallSettings(true);
+  if (!home_.gate) {
+    stallSettings(true);
+  }
   motion.beginHoming();
 }
 
@@ -1830,8 +1892,25 @@ void Protocol::beginHome(int joint) {
 // of that approach (D-38), or the backstop (TMC5160: its stall flag or a 0 reading;
 // TMC2209: DIAG). Finishes with `! HOMED ...`, `! STOPPED` (STOP), or
 // `! FAULT code=HOME_FAILED joint=.. reason=no_stall|spread|low_baseline|no_answer|diag_high`
+// (gates: no_gate|gate_stuck|gate_wide|spread)
 // (FAULT forgets every position). The other joints keep theirs: homed=1 once every joint is
 // known (HOME or SETPOS). TRACE: a `! SG` event per reading and a `! TOUCH` per stall.
+//
+// With HOMEGATE (D-40) the joint homes to its optical gate instead, at the run current:
+//   1. if the gate reads blocked, moves away (-dir) until it clears, at most `clearance`
+//      (the flag's width), else reason=gate_stuck: the flag can't be that wide, so
+//      gate_blocked_reads is wrong (or the gate is unplugged, or the flag jammed in it);
+//   2. searches toward the gate (dir) at fast_rate, at most `search`, until it trips
+//      (reason=no_gate if it doesn't): position = stop_pos (roughly);
+//   3. after the first trip and its retreat: the polarity check. Moves on away from the gate
+//      (-dir) by 2 x `clearance`, which must read clear the whole way (only the small tab
+//      blocks the gate), else reason=gate_wide: what read "blocked" is far wider than a tab,
+//      so gate_blocked_reads is wrong and the trip was the tab's far edge. Then comes back;
+//   4. `touches` times: backs off past the trip by `retouch` (the gate must then read clear,
+//      else gate_stuck), approaches at `rate` until it trips; the median trip is stop_pos;
+//   5. moves to stop_pos - dir x backoff.
+// Each trip notes the position in the interrupt and slows down, so the flag is passed a
+// little. `! TOUCH ... how=gate` per trip with TRACE; no `! SG`.
 void Protocol::cmdHome(const char* seq, int argc, char** argv) {
   if (!needConfigured(seq) || !needState(seq, true, false, false)) {
     return;
@@ -1848,7 +1927,8 @@ void Protocol::cmdHome(const char* seq, int argc, char** argv) {
   }
   char message[64];
   if (!homeConfig_[joint].set || !homeConfig_[joint].sgSet) {
-    snprintf(message, sizeof(message), "%s needs HOMECFG and HOMESG", kJointNames[joint]);
+    snprintf(message, sizeof(message), "%s needs HOMECFG and HOMESG or HOMEGATE",
+             kJointNames[joint]);
     err(seq, "BAD_STATE", message);
     return;
   }
@@ -1863,7 +1943,11 @@ void Protocol::cmdHome(const char* seq, int argc, char** argv) {
   trace_ = trace;
   beginHome(joint);
   ok(seq);
-  startHomeStep(home_.clearance > 0 ? HomeStep::kClear : HomeStep::kFast);
+  if (home_.gate) {
+    startHomeStep(gateBlocked() ? HomeStep::kClear : HomeStep::kFast);
+  } else {
+    startHomeStep(home_.clearance > 0 ? HomeStep::kClear : HomeStep::kFast);
+  }
 }
 
 #if BENCH_TESTS
@@ -1946,6 +2030,49 @@ void Protocol::startHomeStep(HomeStep step) {
   }
   homeStep_ = step;
   const HomeConfig& h = home_;
+  if (h.gate) {
+    int32_t pos = motion.position(homeJoint_);
+    switch (step) {
+      case HomeStep::kClear:
+        startGateSearch(-h.dir, h.clearance, h.fastRate, false);
+        break;
+      case HomeStep::kFast:
+        pass_ = 0;
+        startGateSearch(h.dir, h.search, h.fastRate, true);
+        break;
+      case HomeStep::kRetreat: {
+        int32_t past = (pos - lastTrip_) * h.dir;  // how far the slow-down passed the trip
+        motion.startHomeMove(homeJoint_, -h.dir, (past > 0 ? past : 0) + h.retouch, true,
+                             h.fastRate, h.accel);
+        break;
+      }
+      case HomeStep::kTouch:
+        pass_ = touchDone_ + 1;
+        startGateSearch(h.dir, 2 * h.retouch, h.rate, true);
+        break;
+      case HomeStep::kCheck:
+        // Away from the gate: must stay clear (a search that trips on "blocked").
+        startGateSearch(-h.dir, 2 * h.clearance, h.fastRate, true);
+        break;
+      case HomeStep::kReturn:
+        motion.startHomeMove(homeJoint_, h.dir, checkMoved_, true, h.fastRate, h.accel);
+        break;
+      case HomeStep::kBackoff: {
+        // To exactly stop_pos - dir x backoff, whatever the last slow-down passed.
+        int32_t delta = h.stopPos - h.dir * h.backoff - pos;
+        if (delta != 0) {
+          motion.startHomeMove(homeJoint_, delta > 0 ? 1 : -1, delta > 0 ? delta : -delta,
+                               true, h.rate, h.accel);
+        } else {
+          finishHoming(kHomeArrived);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return;
+  }
   switch (step) {
     case HomeStep::kClear:
       motion.startHomeMove(homeJoint_, -h.dir, h.clearance, true, h.fastRate, h.accel);
@@ -2007,6 +2134,12 @@ void Protocol::pollHoming() {
     return;
   }
   uint8_t result = motion.homeResult();
+  if (home_.gate && homeStep_ != HomeStep::kScan) {
+    if (result != kHomeMoving) {
+      pollGate(result);
+    }
+    return;
+  }
   if (result == kHomeMoving) {
     if (homeStep_ == HomeStep::kFast || homeStep_ == HomeStep::kTouch ||
         homeStep_ == HomeStep::kScan) {
@@ -2067,15 +2200,123 @@ void Protocol::pollHoming() {
       finishScan(stalled);
       break;
     case HomeStep::kNone:
+    case HomeStep::kCheck:   // gates only
+    case HomeStep::kReturn:
       break;
   }
 }
 
 void Protocol::traceTouch() {
-  if (trace_) {
+  if (trace_ && home_.gate) {
+    say("! TOUCH pass=%u pos=%ld how=gate\n", pass_, static_cast<long>(lastTrip_));
+  } else if (trace_) {
     say("! TOUCH pass=%u pos=%ld how=%s\n", pass_,
         static_cast<long>(motion.position(homeJoint_)),
         motion.homeHard() || backstopTrip_ ? "hard" : "drop");
+  }
+}
+
+// ----- gate homing (D-40) -----
+
+FastPin Protocol::gatePin() const {
+  return fastPin(kEndstopPins[jointEndstop(static_cast<Joint>(homeJoint_))]);
+}
+
+bool Protocol::gateBlocked() const {
+  FastPin pin = gatePin();
+  return ((pin.port->IDR & pin.bit) != 0) == (home_.blocked != 0);
+}
+
+// A search of at most `steps` in `dir` that ends (softly) when the gate reads blocked
+// (blocked true) or clear (false).
+void Protocol::startGateSearch(int8_t dir, int32_t steps, uint32_t rate, bool blocked) {
+  motion.startHomeMove(homeJoint_, dir, steps, false, rate, home_.accel);
+  bool level = blocked ? home_.blocked != 0 : home_.blocked == 0;
+  motion.armDiag(gatePin(), level, true);
+}
+
+// Main loop: the gate sequence (cmdHome) from move to move, once a move has ended.
+void Protocol::pollGate(uint8_t result) {
+  bool tripped = result == kHomeStalled;
+  if (result == kHomeStopped) {
+    finishHoming(result);  // STOP (while backing off, the position is still known)
+    return;
+  }
+  switch (homeStep_) {
+    case HomeStep::kClear:
+      if (tripped) {
+        startHomeStep(HomeStep::kFast);
+      } else {
+        failReason_ = "gate_stuck";
+        finishHoming(kHomeNotFound);
+      }
+      break;
+    case HomeStep::kFast:
+      searched_ = motion.homeDone();
+      if (!tripped) {
+        finishHoming(result);  // not found: no_gate
+        break;
+      }
+      lastTrip_ = motion.homeTripPos();
+      traceTouch();
+      // The count read lastTrip_ at the trip: shift it so the trip is stop_pos (roughly).
+      motion.setJointPosition(homeJoint_,
+                              motion.position(homeJoint_) + home_.stopPos - lastTrip_);
+      lastTrip_ = home_.stopPos;
+      if (home_.touches == 0) {
+        median_ = home_.stopPos;
+        spread_ = 0;
+      }
+      startHomeStep(HomeStep::kRetreat);  // then the polarity check (kCheck)
+      break;
+    case HomeStep::kRetreat:
+      if (gateBlocked()) {
+        failReason_ = "gate_stuck";
+        finishHoming(kHomeNotFound);
+      } else {
+        startHomeStep(gateChecked_ ? HomeStep::kTouch : HomeStep::kCheck);
+      }
+      break;
+    case HomeStep::kCheck:
+      if (tripped) {
+        failReason_ = "gate_wide";  // "blocked" far wider than the tab: wrong polarity
+        finishHoming(kHomeNotFound);
+        break;
+      }
+      gateChecked_ = true;
+      checkMoved_ = motion.homeDone();
+      if (home_.touches == 0) {
+        markFound();
+        startHomeStep(HomeStep::kBackoff);
+      } else {
+        startHomeStep(HomeStep::kReturn);
+      }
+      break;
+    case HomeStep::kReturn:
+      startHomeStep(HomeStep::kTouch);
+      break;
+    case HomeStep::kTouch:
+      if (!tripped) {
+        finishHoming(result);
+        break;
+      }
+      lastTrip_ = motion.homeTripPos();
+      traceTouch();
+      touchPos_[touchDone_++] = lastTrip_;
+      if (touchDone_ < home_.touches) {
+        startHomeStep(HomeStep::kRetreat);
+      } else if (settleTouches()) {
+        markFound();
+        startHomeStep(HomeStep::kBackoff);
+      } else {
+        finishHoming(kHomeNotFound);
+      }
+      break;
+    case HomeStep::kBackoff:
+      finishHoming(result);
+      break;
+    default:
+      break;
   }
 }
 
@@ -2217,12 +2458,14 @@ void Protocol::watchStall() {
 }
 
 void Protocol::finishHoming(uint8_t result) {
-  stallSettings(false);
+  if (!home_.gate) {
+    stallSettings(false);
+  }
   homeStep_ = HomeStep::kNone;
   const char* name = kJointNames[homeJoint_];
   const char* reason = failReason_;
   if (!reason && result == kHomeNotFound) {
-    reason = "no_stall";
+    reason = home_.gate ? "no_gate" : "no_stall";
   }
   if (reason) {
     forgetPositions();
@@ -2436,11 +2679,13 @@ const char* const kHelp =
     "Protocol v3 commands (docs/control_system_decisions.md, section 4):\n"
     "  HELLO, LIMITS <joint> <min> <max> <max_rate>, ENABLE, DISABLE, HOME <joint>,\n"
     "  SETPOS <6 steps>, SEG <dur_us> <6 steps>, GO, END, STOP, STATUS, CLEAR, PING\n"
-    "  HOME <joint> [TRACE]          stall homing (D-38); TRACE: ! SG per reading\n"
+    "  HOME <joint> [TRACE]          stall (D-38) or gate (D-40) homing; TRACE: ! SG/TOUCH\n"
     "  HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff>\n"
     "          <clearance> <retouch>           homing moves, steps (from arm.yaml)\n"
     "  HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches>\n"
     "         <max_spread>                      homing stall detection\n"
+    "  HOMEGATE <joint> <blocked 0|1> <touches> <max_spread>\n"
+    "                                           home to the optical gate instead (D-40)\n"
     "Driver table (from arm_config; ros2 run arm_config arm_config_board_lines prints it):\n"
     "  DRIVER <name> <joint> <slot> <5160|2209> <invert 0|1> <current_ma> <microsteps>\n"
     "  COMMIT <count>               check and apply the DRIVER lines since HELLO. Fixed\n"

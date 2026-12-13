@@ -20,6 +20,11 @@ def show():
     """Each joint's computed steps_per_unit, limits in units and steps, and max_rate."""
     cfg = _load(show.__doc__)
     print(f'{cfg.path}  (lens: {cfg.lens.get("name", "-")})')
+    gates = [j for j in cfg.joints if j.homing and j.homing.method == 'gate']
+    if gates:
+        blocked = gates[0].homing.blocked_reads
+        print(f'gate_blocked_reads {blocked}: a gate reads {blocked} with its flag in it, '
+              f'{1 - blocked} when clear (ENDSTOPS)')
     for j in cfg.joints:
         lo, hi = j.step_limits()
         limits = (f'continuous (yaml {j.limit_min:g}..{j.limit_max:g})' if j.continuous
@@ -34,7 +39,15 @@ def show():
             print(f'  driver {d.name}: slot {d.slot} {d.type} {d.run_current_ma} mA'
                   f'{"  inverted" if d.invert_dir else ""}')
         h = j.homing
-        if h:
+        if h and h.method == 'gate':
+            u = j.unit
+            print(f'  homing (gate): {"+" if h.direction > 0 else "-"} to the gate, which trips '
+                  f'at {h.gate_at:g} {u}; first search {h.fast_speed:g} {u}/s (at most '
+                  f'{h.search:g}), then {h.touches} touches at {h.speed:g} {u}/s from '
+                  f'{h.retouch:g} back (spread at most {h.max_spread:g}); ends at {h.end:g}')
+            print(f'    starts on the flag: moves off it first, at most flag_width '
+                  f'{h.flag_width:g}')
+        elif h:
             u = j.unit
             print(f'  homing ({h.method}): {"+" if h.direction > 0 else "-"} to the stop at '
                   f'{h.stop_at:g} {u}; first search {h.fast_speed:g} {u}/s (at most '
@@ -46,8 +59,8 @@ def show():
             blind = j.blind_distance(h.speed)
             print(f'    blind distance: {blind:.4g} {u} at speed, '
                   f'{j.blind_distance(h.fast_speed):.4g} at fast_speed')
-            print('  HOMECFG ' + ' '.join(str(v) for v in j.homecfg_args()))
-            print('  HOMESG ' + ' '.join(str(v) for v in j.homesg_args()))
+        for command, args in j.homing_requests():
+            print(f'  {command} ' + ' '.join(str(v) for v in args))
     units = {'lateral': 'm', 'z': 'm', 'pan': 'rad', 'tilt': 'rad', 'focus': 'rad'}
     print('\njog (camera limits): ' + ('none (live jogging unavailable)' if cfg.jog is None
                                        else ''))
@@ -57,8 +70,8 @@ def show():
 
 
 def lines(cfg):
-    """The DRIVER, COMMIT, LIMITS, HOMECFG and HOMESG requests that configure the board (protocol v3), with
-    '-' as the sequence number, as typed by hand."""
+    """The DRIVER, COMMIT, LIMITS, HOMECFG and HOMESG/HOMEGATE requests that configure the
+    board (protocol v3), with '-' as the sequence number, as typed by hand."""
     rows = cfg.driver_rows()
     out = ['- DRIVER ' + ' '.join(str(v) for v in row) for row in rows]
     out.append(f'- COMMIT {len(rows)}')
@@ -66,9 +79,8 @@ def lines(cfg):
         lo, hi = j.step_limits()
         out.append(f'- LIMITS {j.name} {lo} {hi} {j.max_rate()}')
     for j in cfg.joints:
-        if j.homing:
-            out.append('- HOMECFG ' + ' '.join(str(v) for v in j.homecfg_args()))
-            out.append('- HOMESG ' + ' '.join(str(v) for v in j.homesg_args()))
+        for command, args in j.homing_requests():
+            out.append(f'- {command} ' + ' '.join(str(v) for v in args))
     return out
 
 

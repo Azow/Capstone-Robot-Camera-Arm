@@ -8,7 +8,7 @@ All commands are run in WSL unless marked PowerShell.
 --------------------------------------------------
     cd ~/capstone_ws
     source /opt/ros/jazzy/setup.bash
-    colcon build --packages-select arm_bridge arm_bench
+    colcon build --packages-select arm_config arm_bridge arm_bench
     source install/setup.bash
 
 
@@ -36,6 +36,10 @@ c) Start the window with that port:
     source ~/capstone_ws/install/setup.bash
     ros2 run arm_bench motor_test --port /dev/ttyACM0
 
+    Connect sends the board its driver table from arm.yaml, so no pasting is needed.
+    If the connect says the board has a different driver table (arm.yaml changed since
+    the board was set up), reset the board and connect again.
+
 If the window says "permission denied" on the port:
     sudo usermod -aG dialout $USER
 then restart WSL (PowerShell: wsl --shutdown).
@@ -43,24 +47,29 @@ then restart WSL (PowerShell: wsl --shutdown).
 
 Options
 -------
-    --port      serial port of the board
-    --config    arm.yaml to use (default: arm_config's config/arm.yaml)
-    --data-dir  where results.csv and ranges.yaml are kept (default: ~/arm_bench)
+    --port      serial port of the board (default: the first one found, e.g.
+                /dev/ttyACM0 or /dev/octopus)
+    --config    arm.yaml to use (default: the installed arm_config config/arm.yaml,
+                else the one in the source tree)
+    --data-dir  where results.csv and ranges.yaml are kept
+                (default: ~/arm_bench)
 
 
 4. Automated tests (no window; uses the fake board)
 ---------------------------------------------------
     cd ~/capstone_ws/src/arm_bench
-    PYTHONPATH=../arm_bridge:. python3 -m pytest -q test
+    PYTHONPATH=../arm_config:../arm_bridge:. python3 -m pytest -q test
 
 
 Using the window (short version; README.md has more)
 ----------------------------------------------------
-1. Connect. Enable all / Disable all check that every driver turns on and off.
-2. Power only the joint under test (bench firmware): Power row, one button per joint
-   (green = on), or "Power this joint only". With "Only the selected joint" ticked,
+1. Connect. Enable all runs DRIVERS (checks every driver answers), then ENABLE.
+   Disable all switches every joint off.
+2. Power only the joint under test (bench build): Power row, one button per joint
+   (green = on), or "Power <joint> only". With "Only the selected joint" ticked,
    picking a joint powers just that one. It asks before switching Z off.
    A joint that was switched off shows "unknown" until you Set lower here for it.
+   On the run build only Enable all / Disable all work.
 3. Get the joint to its lower end: jog there, or switch it off, move it by hand, switch
    it on. Line up your marker, then click Set lower here.
 4. Jog to the other end, then click Set upper here (ranges are saved between sessions).
@@ -70,12 +79,48 @@ Using the window (short version; README.md has more)
 
 Esc stops at any time. Space = emergency stop: stops and disables every driver.
 
-Focus stall test tab (flash the bench firmware: #define BENCH_TESTS 1):
-1. In the tab: Focus off, turn the focus ring by hand onto one hard stop, then
-   Power focus only (every other motor stays off) and Set zero here.
-2. Direction toward the other stop; speed, stall threshold, current, max travel.
-3. Start seek. Compare measured vs predicted steps (README.md has how to pick a threshold).
-   The fake board has a pretend lens 4650 steps long, to try it without hardware.
+Homing tab (Z, R, FOCUS: stall homing only; THETA/YAW/PITCH home to gates from the
+Home & offset tab; homing is in both builds, the scans need the bench build):
+1. Pick the joint and power it (Power only this). Enable all first if needed.
+2. Home (trace) runs the board's homing for that joint and plots each StallGuard
+   reading. Try other values in the boxes, then Home (trace) again.
+3. Copy the suggested values into arm.yaml by hand. The window does not change arm.yaml.
+   What the settings mean: firmware/README.md, "Stall homing".
+
+Calibrate box (HIDDEN for now: SHOW_CALIBRATE = True in motor_test.py brings it
+back; in the Speed / accel tab, right; bench build: the drives into hard stops
+use SGSCAN). Origin first, then range, for the joint picked in "Joint and range". The
+origin is the RViz start pose (every joint at 0). Power the joint first.
+  THETA, YAW: Home to the gate, Measure 2 full turns (each time: clockwise until the
+      gate trips again = steps per turn, then a turn back counterclockwise to unwind the
+      cables), jog to the origin, Set origin here.
+  PITCH: Home to the gate (its lowest point), jog to level, Mark level (0) = origin, jog
+      to straight down, Mark second angle (-90 deg; change it if you mark another angle).
+  Z (homes up): Drive down into the base, jog up to where the belt is just tight and the
+      arm just lifts, Set origin here, then Find the top: it homes up and comes back to the
+      origin. If it is off, jog and Set origin here again. Optional: the tape-measured
+      travel from the origin to the top stop.
+  R, FOCUS: Home (the stall is the origin), then Find the far stop (it comes back after).
+      R: optional tape-measured travel stop to stop.
+It shows the measured keys as YAML: Copy, then paste them over the same keys in arm.yaml
+yourself (it never writes arm.yaml), and rebuild arm_config. A green line says arm_config
+accepts the values. Limits: 5 mm inside each hard stop (Z: min = the origin by default).
+Esc stops (and cancels the sequence). Marks are lost when the window closes.
+The fake board has pretend far stops and a gate every turn, so all of it can be tried
+without hardware.
+
+Home & offset tab (any joint with homing:, either build): sets where the origin is.
+1. Pick the joint, power it, Home: it stops just off its stop or gate.
+2. Jog (- / +) until the joint is in its RViz start pose (Z homes up: jog it down).
+3. Use this as the origin, Copy, paste over that key (gate_at / stop_at) in arm.yaml.
+4. colcon build --packages-select arm_config, restart the window (and the main app),
+   Home, then Go to origin (0) to check it lands on the start pose.
+Nothing is written for you. Esc stops.
+
+Console / log tab: type a board command (HELP lists the ones this build has). The box is
+off while something moves.
+
 Disable all lets Z drop: park it at the bottom first.
 Jogging has no limits: watch the hard stops, especially FOCUS.
-Results go to ~/arm_bench/results.csv (also shown in the Results tab).
+Results go to ~/arm_bench/results.csv (also shown in the Results tab). The range ends go to ~/arm_bench/ranges.yaml.
+The Homing tab saves nothing.

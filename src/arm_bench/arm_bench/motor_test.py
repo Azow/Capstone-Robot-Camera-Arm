@@ -4,10 +4,12 @@ Two tests and the homing tuner, one tab each. Speed / accel: put a marker at the
 run out-and-back cycles at a speed and acceleration. Every test ends back at the lower end:
 if the marker still lines up, no steps were skipped (a skip loses 4 full steps, 7.2 deg at
 the motor, so it shows). Mark it Acceptable or Skipped and it goes into results.csv.
-Focus stall test (stall_panel.py, needs the bench firmware build): measures the focus
-ring's throw between its hard stops by StallGuard and compares it with arm.yaml.
+The Calibrate box (calibrate_panel.py: range and steps per unit) is built but HIDDEN for
+now (SHOW_CALIBRATE); Home & offset finds the origins.
 Homing (homing_panel.py): tune Z/R/Focus stall homing with HOME TRACE and SGSCAN plots,
 Auto sgt, and suggested arm.yaml values (scans need the bench build).
+Home & offset (home_offset_panel.py): home one joint, jog it to the origin (the RViz start
+pose) and get its homing offset (gate_at / stop_at) to paste into arm.yaml. Run or bench build.
 
 Esc stops. Space stops and disables every driver (an emergency stop), except while typing
 in the console box.
@@ -36,13 +38,15 @@ import arm_config
 from arm_bridge.planner import load_config
 
 from arm_bench import results
+from arm_bench.calibrate_panel import CalibratePanel
+from arm_bench.home_offset_panel import HomeOffsetPanel
 from arm_bench.homing_panel import HomingPanel
-from arm_bench.stall_panel import StallPanel
 from arm_bench.bench import (
     MAX_TEST_RATE, Bench, display_to_steps, motor_rev_s, steps_to_display, unit,
 )
 
 POLL_MS = 20
+SHOW_CALIBRATE = False   # the Calibrate box (range, steps per unit): hidden until we measure length
 ROTARY_STEPS = (0.1, 1.0, 5.0, 15.0, 45.0, 90.0)   # deg
 LINEAR_STEPS = (0.1, 1.0, 5.0, 20.0, 50.0, 100.0)  # mm
 STOP_COLOR = QColor(200, 30, 30)
@@ -145,12 +149,15 @@ class MotorTestWindow(QWidget):
         left.addStretch()
         middle.addLayout(left)
         middle.addWidget(self._build_test(), 1)
-        self.stall_panel = StallPanel(self)
+        self.calibrate_panel = CalibratePanel(self)
+        middle.addWidget(self.calibrate_panel, 1)
+        self.calibrate_panel.setVisible(SHOW_CALIBRATE)
         self.modes = QTabWidget()
         self.modes.addTab(speed_page, 'Speed / accel test')
-        self.modes.addTab(self.stall_panel, 'Focus stall test')
         self.homing_panel = HomingPanel(self)
         self.modes.addTab(self.homing_panel, 'Homing')
+        self.home_offset_panel = HomeOffsetPanel(self)
+        self.modes.addTab(self.home_offset_panel, 'Home & offset')
         self.modes.currentChanged.connect(self._follow_selection)
         layout.addWidget(self.modes, 2)
 
@@ -170,7 +177,7 @@ class MotorTestWindow(QWidget):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(POLL_MS)
-        self.resize(1150, 900)
+        self.resize(1500, 950)
 
     # ----- layout ------------------------------------------------------------
 
@@ -405,12 +412,11 @@ class MotorTestWindow(QWidget):
         return self.bench.config.joints[self._joint()]
 
     def _power_target(self):
-        """The joint the Power row's "only" acts on: FOCUS on the focus stall tab, else the
-        joint picked in the speed test."""
-        if self.modes.currentWidget() is self.stall_panel:
-            return self.stall_panel.joint_index
+        """The joint the Power row's "only" acts on: the one picked on the current tab."""
         if self.modes.currentWidget() is self.homing_panel:
             return self.homing_panel.joint_index
+        if self.modes.currentWidget() is self.home_offset_panel:
+            return self.home_offset_panel.joint_index
         return self._joint()
 
     def _fmt(self, steps):
@@ -460,6 +466,8 @@ class MotorTestWindow(QWidget):
             self._log('Disable failed')
 
     def stop(self):
+        self.calibrate_panel.cancel()
+        self.home_offset_panel.cancel()
         self.bench.stop()
 
     def _apply_power(self, joints_on):
@@ -507,6 +515,8 @@ class MotorTestWindow(QWidget):
         if not self.bench.connected:
             return
         self._log('E-STOP (Space): stopping and disabling all drivers')
+        self.calibrate_panel.cancel()
+        self.home_offset_panel.cancel()
         self.bench.emergency_stop()
         self.drivers.setText('<span style="color:#c00"><b>E-STOP:</b> all drivers disabled. '
                              'Motors are free; the board forgot where they are.</span>')
@@ -658,7 +668,9 @@ class MotorTestWindow(QWidget):
         self.only_selected.setEnabled(per_joint)
         self.power_note.setText('' if per_joint or not connected else
                                 'single-joint power needs the bench firmware')
-        self.joint_box.setEnabled(not moving and not b.awaiting_verdict)
+        self.joint_box.setEnabled(not moving and not b.awaiting_verdict
+                                  and not self.calibrate_panel.cal.busy
+                                  and not self.home_offset_panel.ho.busy)
         self.set_lower.setEnabled(idle and joint_on)
         self.set_upper.setEnabled(idle and b.position_known(joint))
         self.go_lower.setEnabled(can_move)
@@ -680,8 +692,9 @@ class MotorTestWindow(QWidget):
             self.verdict.setText('')
         if not self.estimate.text() and steps is not None and upper is not None:
             self._update_test_labels()
-        self.stall_panel.tick()
         self.homing_panel.tick()
+        self.calibrate_panel.tick()
+        self.home_offset_panel.tick()
 
     def closeEvent(self, event):
         self.bench.disconnect()

@@ -10,7 +10,8 @@ test can use it.
     j = cfg.joint('THETA')
     j.steps_per_unit, j.min, j.max, j.continuous, j.drivers, j.unit
     j.to_steps(x), j.to_units(s), j.step_limits(), j.max_rate()
-    j.homing, j.homecfg_args(), j.homesg_args()   # stall homing (None, or HOMECFG/HOMESG args)
+    j.homing, j.homing_requests()     # homing (None, or [(HOMECFG, args), (HOMESG|HOMEGATE, args)])
+    j.homecfg_args(), j.homesg_args(), j.homegate_args()   # each of those alone (None: n/a)
     cfg.jog.lateral.speed, cfg.jog.z.accel, ...   # live jogging's camera limits (None: none)
 
 `JointConfig.min/max` are the limits the planner, jogging and the board use. For a continuous
@@ -40,7 +41,7 @@ MAX_CURRENT_MA = {'TMC5160': 2400, 'TMC2209': 1750}
 MAX_DRIVER_NAME = 7
 BOARD_TYPE = {'TMC5160': '5160', 'TMC2209': '2209'}   # as DRIVER sends it
 KINDS = {'revolute': 'rad', 'prismatic': 'm', 'focus': 'rad'}
-HOMING_METHODS = ('stall',)
+HOMING_METHODS = ('stall', 'gate')   # D-38 StallGuard into a hard stop; D-40 optical gate
 # The `sgt` each driver type takes: TMC5160 SGT (shifts the StallGuard2 reading's range),
 # TMC2209 SGTHRS (its DIAG pin trips at SG_RESULT <= 2 x SGTHRS).
 SGT_RANGE = {'TMC5160': (-64, 63), 'TMC2209': (0, 255)}
@@ -67,9 +68,11 @@ class DriverConfig:
 
 @dataclass(frozen=True)
 class HomingConfig:
-    """A joint's `homing:` block (D-38, D-36): find a hard stop by StallGuard. Units are the
-    joint's (m or rad, per s, per s^2)."""
-    direction: int         # +1 / -1: the way to the hard stop
+    """A joint's `homing:` block. method stall (D-38, D-36): find a hard stop by StallGuard;
+    method gate (D-40): find where an optical gate trips. Units are the joint's (m or rad,
+    per s, per s^2). A gate keeps gate_at in stop_at and flag_width in clearance, and has
+    no StallGuard settings (sgt, current_ma 0)."""
+    direction: int         # +1 / -1: the way to the hard stop (or the gate)
     speed: float           # the touches (the accurate approaches)
     fast_speed: float      # the first search, which finds the stop roughly
     accel: float
@@ -87,6 +90,17 @@ class HomingConfig:
     confirm: int = 2       # averages in a row under the threshold
     learn: int = 16        # readings that make the baseline
     method: str = 'stall'
+    blocked_reads: int = 1   # gate: the pin's level with the flag in it (gate_blocked_reads)
+
+    @property
+    def gate_at(self):
+        """Gate: where the gate trips, approached in `direction`."""
+        return self.stop_at
+
+    @property
+    def flag_width(self):
+        """Gate: the most the flag can block the gate."""
+        return self.clearance
 
     @property
     def end(self):
@@ -158,12 +172,30 @@ class JointConfig:
 
     def homesg_args(self):
         """HOMESG's arguments (the stall detection): (joint, sgt, current_ma, drop_pct,
-        filter, confirm, learn, touches, max_spread steps). None if no homing."""
+        filter, confirm, learn, touches, max_spread steps). None if no stall homing."""
         h = self.homing
-        if h is None:
+        if h is None or h.method != 'stall':
             return None
         return (self.name, h.sgt, h.current_ma, round(h.drop * 100), h.filter, h.confirm,
                 h.learn, h.touches, round(h.max_spread * abs(self.steps_per_unit)))
+
+    def homegate_args(self):
+        """HOMEGATE's arguments (D-40): (joint, blocked 0|1, touches, max_spread steps). None
+        if the joint doesn't home to a gate."""
+        h = self.homing
+        if h is None or h.method != 'gate':
+            return None
+        return (self.name, h.blocked_reads, h.touches,
+                round(h.max_spread * abs(self.steps_per_unit)))
+
+    def homing_requests(self):
+        """The requests that set up this joint's homing on the board, as (command, args):
+        HOMECFG, then HOMESG (stall) or HOMEGATE (gate). [] if no homing."""
+        if self.homing is None:
+            return []
+        if self.homing.method == 'gate':
+            return [('HOMECFG', self.homecfg_args()), ('HOMEGATE', self.homegate_args())]
+        return [('HOMECFG', self.homecfg_args()), ('HOMESG', self.homesg_args())]
 
     def blind_distance(self, speed):
         """How far an approach at `speed` goes before it can see a stall: the ramp, the
@@ -323,7 +355,7 @@ def _driver(name, raw):
     return d
 
 
-def _joint(name, raw, full_steps, lens):
+def _joint(name, raw, full_steps, lens, gate_blocked_reads=1):
     def need(key):
         if key not in raw:
             raise ConfigError(f'{name}: missing {key}')
@@ -365,7 +397,7 @@ def _joint(name, raw, full_steps, lens):
         raise ConfigError(f'{name}: every driver on a joint needs the same run_current_ma '
                           f'(D-12), got {sorted(currents)}')
 
-    homing = _homing(name, raw.get('homing'), lo, hi, drivers)
+    homing = _homing(name, raw.get('homing'), lo, hi, drivers, gate_blocked_reads)
     home = float(need('home'))
     continuous = bool(raw.get('continuous', False))
     if continuous:
@@ -385,14 +417,20 @@ def _joint(name, raw, full_steps, lens):
     return joint
 
 
+# method stall (the default)
 HOMING_KEYS = {'method', 'direction', 'speed', 'fast_speed', 'accel', 'search', 'stop_at',
                'backoff', 'clearance', 'touches', 'retouch', 'max_spread', 'drop', 'filter',
                'confirm', 'learn', 'sgt', 'current_ma'}
 HOMING_REQUIRED = {'direction', 'speed', 'fast_speed', 'accel', 'search', 'stop_at', 'backoff',
                    'sgt', 'current_ma'}
+# method gate (D-40)
+GATE_KEYS = {'method', 'direction', 'speed', 'fast_speed', 'accel', 'search', 'gate_at',
+             'flag_width', 'backoff', 'touches', 'retouch', 'max_spread'}
+GATE_REQUIRED = {'method', 'direction', 'speed', 'fast_speed', 'accel', 'search', 'gate_at',
+                 'flag_width', 'backoff'}
 
 
-def _homing(name, raw, lo, hi, drivers):
+def _homing(name, raw, lo, hi, drivers, gate_blocked_reads=1):
     """A joint's `homing:` block, checked (None if there is none). The blind-distance checks
     need the whole joint: _check_blind runs after."""
     if raw is None:
@@ -400,15 +438,17 @@ def _homing(name, raw, lo, hi, drivers):
     where = f'{name}: homing'
     if not isinstance(raw, dict):
         raise ConfigError(f'{where} must be a mapping')
+    method = raw.get('method', 'stall')
+    if method not in HOMING_METHODS:
+        raise ConfigError(f'{where}: method {method!r} is not one of {HOMING_METHODS}')
+    if method == 'gate':
+        return _gate_homing(where, raw, lo, hi, gate_blocked_reads)
     unknown = sorted(set(raw) - HOMING_KEYS)
     if unknown:
         raise ConfigError(f'{where}: unknown {", ".join(unknown)}')
     missing = sorted(HOMING_REQUIRED - set(raw))
     if missing:
         raise ConfigError(f'{where}: missing {", ".join(missing)}')
-    method = raw.get('method', 'stall')
-    if method not in HOMING_METHODS:
-        raise ConfigError(f'{where}: method {method!r} is not one of {HOMING_METHODS}')
     d = HomingConfig(0, 0, 0, 0, 0, 0, 0, 0, 0)   # for the defaults
     h = HomingConfig(
         direction=int(raw['direction']), speed=float(raw['speed']),
@@ -463,11 +503,51 @@ def _homing(name, raw, lo, hi, drivers):
     return h
 
 
+def _gate_homing(where, raw, lo, hi, blocked_reads):
+    """method: gate (D-40). No StallGuard, so no driver-type, current or blind-distance
+    checks, and the gate may sit anywhere in the range (a continuous joint passes it)."""
+    unknown = sorted(set(raw) - GATE_KEYS)
+    if unknown:
+        stall_only = sorted(set(unknown) & HOMING_KEYS)
+        hint = f' ({", ".join(stall_only)}: stall homing only)' if stall_only else ''
+        raise ConfigError(f'{where}: unknown {", ".join(unknown)}{hint}')
+    missing = sorted(GATE_REQUIRED - set(raw))
+    if missing:
+        raise ConfigError(f'{where}: missing {", ".join(missing)}')
+    d = HomingConfig(0, 0, 0, 0, 0, 0, 0, 0, 0)   # for the defaults
+    h = HomingConfig(
+        direction=int(raw['direction']), speed=float(raw['speed']),
+        fast_speed=float(raw['fast_speed']), accel=float(raw['accel']),
+        search=float(raw['search']), stop_at=float(raw['gate_at']),
+        backoff=float(raw['backoff']), sgt=0, current_ma=0,
+        clearance=float(raw['flag_width']), touches=int(raw.get('touches', d.touches)),
+        retouch=float(raw.get('retouch', d.retouch)),
+        max_spread=float(raw.get('max_spread', d.max_spread)), method='gate',
+        blocked_reads=blocked_reads)
+    if h.direction not in (1, -1):
+        raise ConfigError(f'{where}: direction must be +1 or -1')
+    if not (h.speed > 0 and h.fast_speed > 0 and h.accel > 0 and h.search > 0
+            and h.flag_width > 0):
+        raise ConfigError(f'{where}: speed, fast_speed, accel, search and flag_width must be '
+                          'above 0')
+    if min(h.backoff, h.retouch, h.max_spread) < 0:
+        raise ConfigError(f'{where}: backoff, retouch and max_spread can\'t be negative')
+    if not 0 <= h.touches <= MAX_TOUCHES:
+        raise ConfigError(f'{where}: touches must be 0..{MAX_TOUCHES}')
+    if h.touches and not h.retouch > 0:
+        raise ConfigError(f'{where}: touches need a retouch distance above 0')
+    if not lo - 1e-9 <= h.end <= hi + 1e-9:
+        raise ConfigError(f'{where}: gate_at - direction x backoff = {h.end:g} is outside the '
+                          f'limits [{lo}, {hi}]')
+    return h
+
+
 def _check_blind(j):
     """Each approach must start far enough from the stop to see the stall: the retouch at
-    `speed`, the clearance (the joint may start against the stop) at `fast_speed`."""
+    `speed`, the clearance (the joint may start against the stop) at `fast_speed`. Gates
+    have no blind distance."""
     h = j.homing
-    if h is None:
+    if h is None or h.method != 'stall':
         return
     where = f'{j.name}: homing'
     if h.touches:
@@ -506,6 +586,10 @@ def _jog(raw):
 
 def parse(data, base_dir, path=None, board_joints=None):
     full_steps = int(data.get('full_steps_per_rev', 200))
+    blocked = data.get('gate_blocked_reads', 1)
+    if blocked not in (0, 1) or isinstance(blocked, bool):
+        raise ConfigError(f'gate_blocked_reads must be 1 or 0 (what ENDSTOPS shows with a '
+                          f'gate blocked), got {blocked!r}')
     lens, lens_file = {}, None
     if data.get('lens'):
         lens_file = os.path.join(base_dir, data['lens'])
@@ -514,7 +598,8 @@ def parse(data, base_dir, path=None, board_joints=None):
     raw_joints = data.get('joints')
     if not isinstance(raw_joints, dict) or not raw_joints:
         raise ConfigError('joints must be a mapping keyed by board name')
-    joints = [_joint(str(n), raw or {}, full_steps, lens) for n, raw in raw_joints.items()]
+    joints = [_joint(str(n), raw or {}, full_steps, lens, blocked)
+              for n, raw in raw_joints.items()]
 
     seen = {}
     for j in joints:

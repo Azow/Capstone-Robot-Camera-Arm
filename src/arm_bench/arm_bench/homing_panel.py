@@ -174,7 +174,9 @@ class HomingPanel(QWidget):
         super().__init__()
         self.window = window
         self.bench = window.bench
-        self.joints = [i for i, j in enumerate(self.bench.arm_config.joints) if j.homing]
+        # StallGuard tuning: stall joints only (gate joints, D-40, have nothing to tune here).
+        self.joints = [i for i, j in enumerate(self.bench.arm_config.joints)
+                       if j.homing and j.homing.method == 'stall']
         self._shown = None        # (run, finished) last summarized
         self._listed = None       # bench.homing_joints() as last shown
         self._sgt_seen = None     # the Auto sgt result already put in the box

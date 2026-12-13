@@ -70,7 +70,7 @@ class ArmBridge:
         self._jog_request = ((0.0,) * 6, -1e9)   # (values, clock time received)
         self._jog_need_rest = True         # a new jog waits for an all-zero request first
         self._queue_size = 0               # the board's segment queue, from HELLO
-        self.caps = {}                     # the board's caps from HELLO (p.V2_CAPS keys)
+        self.caps = {}                     # the board's caps from HELLO (p.CAPS keys)
         self.proto = None                  # the board's protocol version
         self.homeable = []                 # board names of the joints HOME can home (D-38)
         self.sg_events = None              # a list: SG/TOUCH/SCANNED events are appended to it,
@@ -100,11 +100,7 @@ class ArmBridge:
                 raise LinkError(f'board joints are {joints}, arm_bridge has {",".join(p.JOINTS)}')
             board_max = self.caps['max_rate']
             self._queue_size = self.caps['queue']
-            if proto >= 3:
-                self._send_driver_table(link)
-            else:
-                self.log('The board runs the protocol v2 firmware: its driver table (slots, '
-                         'currents, microsteps) is compiled in, not taken from arm.yaml')
+            self._send_driver_table(link)
             for j in self.config.joints:
                 lo, hi = j.step_limits()
                 rate = j.max_rate()
@@ -135,24 +131,32 @@ class ArmBridge:
                             'since it was configured): reset the board')
         raise LinkError(f'COMMIT refused: {reply.code} {reply.message}'.strip())
 
-    def _send_homing(self, link, method):
-        """HOMECFG and HOMESG for every joint with a `homing:` block, if the board can home that way
-        (HELLO's homing=). Returns the joints sent."""
+    def _send_homing(self, link, methods):
+        """HOMECFG and HOMESG (stall) or HOMEGATE (gate, D-40) for every joint with a `homing:`
+        block whose method the board offers (HELLO's homing=, e.g. stall,gate). Returns the
+        joints sent."""
         joints = [j for j in self.config.joints if j.homing]
         if not joints:
             return []
-        if method != 'stall':
+        offered = set((methods or '').split(',')) - {''}
+        if not offered:
             self.log('This firmware cannot home (no homing= in HELLO): use Set home here')
             return []
         spin = self.caps['max_spin_rate']
+        sent = []
         for j in joints:
+            if j.homing.method not in offered:
+                self.log(f'This firmware cannot home {j.urdf_name} ({j.homing.method} homing; '
+                         f'it offers {",".join(sorted(offered))}): flash the current firmware')
+                continue
             args = j.homecfg_args()
             if max(args[2], args[3]) > spin:
                 raise LinkError(f'{j.name} homes at {max(args[2], args[3])} steps/s, the board\'s '
                                 f'homing tops out at {spin}; lower its homing speeds in the config')
-            link.check('HOMECFG', *args)
-            link.check('HOMESG', *j.homesg_args())
-        return [j.name for j in joints]
+            for command, values in j.homing_requests():
+                link.check(command, *values)
+            sent.append(j.name)
+        return sent
 
     def _disconnect(self, reason):
         if self.link:
@@ -288,17 +292,20 @@ class ArmBridge:
         j = self._joint_of(values)
         if j is None:
             return 'Homed'
-        text = (f'{j.urdf_name} homed: found its stop after '
+        gate = j.homing is not None and j.homing.method == 'gate'
+        text = (f'{j.urdf_name} homed: found its {"gate" if gate else "stop"} after '
                 f'{self._distance(j, values.get("searched", 0))}')
         touches = values.get('touches', '-')
         if touches != '-':
             text += (f'; {len(touches.split(","))} touches within '
                      f'{self._distance(j, values.get("spread", 0))}')
-        text += f' (StallGuard baseline {values.get("base", "?")} ± {values.get("noise", "?")}'
-        hard = int(values.get('hard', 0) or 0)
-        if hard:
-            text += f'; {hard} caught by the backstop, not the drop: check the tuning'
-        text += ')'
+        if not gate:
+            text += (f' (StallGuard baseline {values.get("base", "?")} ± '
+                     f'{values.get("noise", "?")}')
+            hard = int(values.get('hard', 0) or 0)
+            if hard:
+                text += f'; {hard} caught by the backstop, not the drop: check the tuning'
+            text += ')'
         if self.board.get('homed') != '1':
             text += '. The other joints: Arm ▾ → Set home here'
         return text
@@ -321,6 +328,13 @@ class ArmBridge:
             'no_answer': 'a driver stopped answering',
             'diag_high': "the driver's DIAG pin read high before any stall (is its DIAG "
                          'jumper fitted?)',
+            'no_gate': f'the gate never tripped in {where} (is it plugged in, its DIAG jumper '
+                       'removed, and the tab passing through it? Check direction and search)',
+            'gate_stuck': 'the gate never cleared: check gate_blocked_reads in the config '
+                          '(ENDSTOPS with the slot open and blocked), that the gate is plugged '
+                          'in, and flag_width',
+            'gate_wide': 'the gate read blocked far wider than its tab: check gate_blocked_reads '
+                         'in the config (ENDSTOPS with the slot open and blocked)',
         }.get(reason, reason)
         return (f'Homing {j.urdf_name} failed: {why}. Positions are lost: Clear fault, then '
                 'home again.')
@@ -380,7 +394,8 @@ class ArmBridge:
             return False, 'Not connected to the board'
         if j.name not in self.homeable:
             return False, (f'{j.urdf_name} has no homing: in the config' if j.homing is None
-                           else 'This firmware cannot home')
+                           else f'This firmware cannot home {j.urdf_name} '
+                                f'({j.homing.method} homing): flash the current firmware')
         if self.jog_enabled:
             return False, 'Turn Jog off first'
         if self.run:
@@ -624,9 +639,8 @@ class ArmBridge:
 
 
 def _caps(values):
-    """The board's caps from a HELLO reply, as ints; p.V2_CAPS for any it doesn't report."""
-    caps = dict(p.V2_CAPS)
-    for key in caps:
-        if key in values:
-            caps[key] = int(values[key])
-    return caps
+    """The board's caps from a HELLO reply, as ints. LinkError if any is missing."""
+    missing = [key for key in p.CAPS if key not in values]
+    if missing:
+        raise LinkError(f'board HELLO is missing {", ".join(missing)}')
+    return {key: int(values[key]) for key in p.CAPS}

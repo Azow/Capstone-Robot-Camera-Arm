@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from arm_bridge.fake_board import FAKE_LENS_SPAN, BoardSim, serve
+from arm_bridge.fake_board import BoardSim, serve
 from arm_bridge.planner import load_config
 from arm_bridge.protocol import MIN_SEGMENT_US
 
-from arm_bench import homing_tune, profile, results, stall
+from arm_bench import homing_tune, profile, results
 from arm_bench.bench import MAX_TEST_RATE, TEST_DONE, Bench, bench_config
 
 CONFIG = Path(__file__).resolve().parents[2] / 'arm_config' / 'config' / 'arm.yaml'
@@ -90,7 +90,7 @@ def test_bench_reopens_limits_to_the_boards_reported_cap(tmp_path):
     assert b.connect(link)
     assert b.board_max_rate == 30000
     assert all(29000 < j.max_rate() <= 30000 for j in b.config.joints)
-    assert b.max_spin_rate == 20000 and b.min_stall_current == 50
+    assert b.max_spin_rate == 20000
     b.disconnect()
 
 
@@ -182,6 +182,16 @@ def test_stop_mid_test_can_still_be_marked(bench):
     assert row['note'].startswith('stopped early')
 
 
+def test_emergency_stop_mid_test_disables(bench):
+    bench.enable_all()
+    bench.set_lower_here(0)
+    bench.ranges['THETA'] = 20000
+    assert bench.run_test(0, 10.0, 20.0, 5, 0.1, 10.0, 20.0)[0]
+    _poll_until(bench, lambda: bench.board.get('state') == 'RUNNING')
+    bench.emergency_stop()
+    _poll_until(bench, lambda: not bench.moving and not bench.enabled)
+
+
 def test_too_fast_is_refused(bench):
     bench.enable_all()
     bench.set_lower_here(4)
@@ -194,60 +204,6 @@ def test_console_passes_commands_through(bench):
     out = bench.send_raw('status')
     assert out[-1].startswith('OK') and 'state=IDLE' in out[-1]
     assert bench.send_raw('BOGUS')[-1].startswith('ERR BAD_CMD')
-
-
-# ----- focus stall test -------------------------------------------------------
-
-def test_stall_compare_matches_arm_yaml():
-    joint = load_config(CONFIG).joints[5]
-    predicted = stall.predicted_span(joint)
-    c = stall.compare(joint, predicted)
-    assert c['error_pct'] == pytest.approx(0.0)
-    assert c['implied_lens_teeth'] == pytest.approx(108.0, abs=0.1)   # arm.yaml's estimate
-    assert stall.parse_sample('SG t=125 steps=60 sg=231') == (0.125, 60, 231)
-    assert stall.parse_sample('7 OK q=64') is None
-
-
-def _seek(bench, steps, sgthrs=30, current=180, rate=4000):
-    ok, message = bench.start_stall_seek(steps, rate, sgthrs, current, {'sgthrs': sgthrs})
-    assert ok, message
-    _poll_until(bench, lambda: bench.seek is None)
-    return bench.seek_result
-
-
-def test_stall_seek_finds_the_fake_lens_span(bench, tmp_path):
-    focus = 5
-    bench.enable_all()
-    bench.set_zero_here(focus)          # the fake ring starts on its close-focus stop
-    row = _seek(bench, -6000)
-    assert row['result'] == stall.STALL_RESULT
-    assert row['span_steps'] == FAKE_LENS_SPAN
-    assert float(row['error_pct']) < 0      # the fake lens is a little short
-    assert len(bench.seek_samples) > 3
-    assert bench.steps[focus] == -FAKE_LENS_SPAN   # the board kept counting
-    assert stall.load(bench.stall_path)[-1]['span_steps'] == str(FAKE_LENS_SPAN)
-    # Back the other way, from the infinity stop: same span, measured from zero.
-    assert bench.set_zero_here(focus)[0]
-    assert _seek(bench, 6000)['span_steps'] == FAKE_LENS_SPAN
-
-
-def test_stall_seek_limit_and_false_trip(bench):
-    bench.enable_all()
-    bench.set_zero_here(5)
-    assert _seek(bench, -500)['result'] == stall.LIMIT_RESULT    # stopped short of the stop
-    row = _seek(bench, -4000, sgthrs=255)                      # threshold above free running
-    assert row['result'] == stall.STALL_RESULT and row['span_steps'] < 1000
-
-
-def test_emergency_stop_aborts_seek_and_disables(bench):
-    bench.enable_all()
-    bench.set_zero_here(5)
-    assert bench.start_stall_seek(-6000, 500, 30, 180, {})[0]
-    _poll_until(bench, lambda: len(bench.seek_samples) > 2)
-    bench.emergency_stop()
-    _poll_until(bench, lambda: bench.seek is None and not bench.enabled)
-    assert bench.seek_result['result'] == stall.ABORTED_RESULT
-    assert not stall.load(bench.stall_path)                     # aborted runs aren't saved
 
 
 # ----- single-joint power (bench firmware) -----------------------------------

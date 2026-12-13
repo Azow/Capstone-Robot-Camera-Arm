@@ -1,4 +1,5 @@
-"""The fake board's stall homing (D-38, D-36): HOME's whole sequence and the bench SGSCAN.
+"""The fake board's homing: stall (D-38, D-36), HOME's whole sequence and the bench SGSCAN;
+and an optical gate (D-40, GateSim at the end).
 
 Mirrors firmware/arm_firmware_v3's homing (Protocol::cmdHome .. finishHoming) closely enough
 to tune against: the same moves, the same StallGuard detector (learn a baseline, then watch
@@ -89,6 +90,8 @@ class HomingSim:
     """One HOME (or SGSCAN) in progress on a BoardSim. update() advances it; it returns event
     lines and, once done, sets `finished`."""
 
+    NOT_FOUND = 'no_stall'   # the FAULT reason when a search finds nothing
+
     def __init__(self, board, joint, cfg, sg, now, trace=False, scan=None):
         """cfg/sg: HOMECFG/HOMESG values (dicts). scan: (steps, stop) for SGSCAN."""
         self.board = board
@@ -145,9 +148,12 @@ class HomingSim:
         return self.board.pos[self.joint] + self.board.true_off[self.joint]
 
     def _remaining(self, direction):
-        """True steps left to the stop in `direction` (None: no stop that way)."""
-        d = (self.stop_true - self._true()) * direction
-        return d if direction == self.cfg['dir'] else None
+        """True steps left to the stop in `direction` (None: no stop that way). The homing
+        stop is at stop_pos; the board may have a far stop the other way (far_stops)."""
+        if direction == self.cfg['dir']:
+            return (self.stop_true - self._true()) * direction
+        far = self.board.far_stops.get(self.joint)
+        return None if far is None else (far - self._true()) * direction
 
     def _one_step(self, direction):
         """Step the counted position; the truth follows unless pushed into the stop."""
@@ -307,7 +313,7 @@ class HomingSim:
         self.finished = True
         b = self.board
         name = p.JOINTS[self.joint]
-        reason = self.fail or ('no_stall' if result == 'not_found' else None)
+        reason = self.fail or (self.NOT_FOUND if result == 'not_found' else None)
         if reason:
             b.forget()
             b.state = p.FAULT
@@ -339,6 +345,194 @@ class HomingSim:
         out.append(p.format_event(p.SCANNED, joint=p.JOINTS[self.joint],
                                   pos=round(b.pos[self.joint]), moved=self.move['done'],
                                   hard=int(stalled)))
+
+
+class GateSim(HomingSim):
+    """One HOME to an optical gate (D-40) on a BoardSim: the firmware's gate sequence
+    (Protocol::pollGate). The pretend gate: a tab blocks it while the joint's true position
+    is within board.gate_width steps of stop_pos on the homing direction's side, so it trips
+    at stop_pos when approached in `dir`. Its pin reads board.gate_level while blocked; the
+    board compares that with HOMEGATE's `blocked`, so a wrong one fails as on the arm. Each
+    trip notes the position and then runs on for the firmware's slow-down distance."""
+
+    NOT_FOUND = 'no_gate'
+
+    def __init__(self, board, joint, cfg, gate, now, trace=False):
+        self.board = board
+        self.joint = joint
+        self.cfg = cfg
+        self.gate = gate
+        self.sg = None            # no StallGuard: _start's tracks stay empty
+        self.n_drivers = 0
+        self.trace = trace
+        self.scan = None
+        self.finished = False
+        self.stop_requested = False
+        self.pass_ = 0
+        self.touches = []
+        self.hard = 0
+        self.searched = 0
+        self.fail = None
+        self.last_base = self.last_noise = -1
+        self.median = self.spread = 0
+        self.last_trip = 0
+        self.checked = False      # the polarity check (gate_wide) done
+        self.check_moved = 0
+        width = board.gate_width
+        self.width = width if width is not None else max(1, cfg['clearance'] // 2)
+        if self.blocked():
+            self._search('clear', -cfg['dir'], cfg['clearance'], cfg['fast_rate'], False, now)
+        else:
+            self._start_fast(now)
+
+    # ----- the pretend gate --------------------------------------------------
+
+    def _tab(self):
+        """True while the tab is in the gate."""
+        d = (self._true() - self.cfg['stop']) * self.cfg['dir']
+        period = self.board.gate_periods.get(self.joint)
+        if period:
+            d %= period      # the tab comes round every turn
+        return 0 <= d < self.width
+
+    def blocked(self):
+        """The gate reads blocked, by HOMEGATE's polarity."""
+        level = self.board.gate_level if self._tab() else 1 - self.board.gate_level
+        return level == self.gate['blocked']
+
+    # ----- moves -------------------------------------------------------------
+
+    def _search(self, step, direction, total, rate, want_blocked, now):
+        self._start(step, direction, total, False, rate, now)
+        self.move.update(want=want_blocked, tripped=False, trip=None, run_on=0)
+
+    def _move(self, step, direction, total, rate, now):
+        self._start(step, direction, total, True, rate, now)
+        self.move.update(want=None, tripped=False, trip=None, run_on=0)
+
+    def _start_fast(self, now):
+        self.pass_ = 0
+        self._search('fast', self.cfg['dir'], self.cfg['search'], self.cfg['fast_rate'], True,
+                     now)
+
+    def _advance(self, now, out):
+        m = self.move
+        if self.stop_requested:
+            return 'stopped'
+        target = int((now - m['t0']) * m['rate'] * self.board.home_speedup)
+        while m['done'] < target:
+            if m['want'] is not None and not m['tripped'] and self.blocked() == m['want']:
+                m['tripped'] = True
+                m['trip'] = round(self.board.pos[self.joint])
+                m['run_on'] = round(m['rate'] ** 2 / (2 * self.cfg['accel']))
+                if m['run_on'] == 0:
+                    return 'tripped'
+            if not m['tripped'] and m['done'] >= m['total']:
+                return 'arrived' if m['to_target'] else 'not_found'
+            self.board.pos[self.joint] += m['dir']
+            m['done'] += 1
+            if m['tripped']:
+                m['run_on'] -= 1
+                if m['run_on'] <= 0:
+                    return 'tripped'
+        if m['to_target'] and m['done'] >= m['total']:
+            return 'arrived'
+        return None
+
+    def _next(self, result, now, out):
+        cfg, gate, step = self.cfg, self.gate, self.step
+        tripped = result == 'tripped'
+        pos = round(self.board.pos[self.joint])
+        if result == 'stopped':
+            self._finish('stopped', out)
+        elif step == 'clear':
+            if tripped:
+                self._start_fast(now)
+            else:
+                self.fail = 'gate_stuck'
+                self._finish('not_found', out)
+        elif step == 'fast':
+            self.searched = self.move['done']
+            if not tripped:
+                self._finish('not_found', out)
+                return
+            self.last_trip = self.move['trip']
+            self._touch_event(out)
+            self._set_pos(pos + cfg['stop'] - self.last_trip)
+            self.last_trip = cfg['stop']
+            if gate['touches'] == 0:
+                self.median = cfg['stop']
+            self._retreat(now)    # then the polarity check
+        elif step == 'retreat':
+            if self.blocked():
+                self.fail = 'gate_stuck'
+                self._finish('not_found', out)
+            elif not self.checked:
+                # Away from the gate by 2 x flag width: must read clear the whole way.
+                self._search('check', -cfg['dir'], 2 * cfg['clearance'], cfg['fast_rate'],
+                             True, now)
+            else:
+                self._touch(now)
+        elif step == 'check':
+            if tripped:
+                self.fail = 'gate_wide'   # "blocked" far wider than the tab: wrong polarity
+                self._finish('not_found', out)
+                return
+            self.checked = True
+            self.check_moved = self.move['done']
+            if gate['touches'] == 0:
+                self._found()
+                self._backoff(now, out)
+            else:
+                self._move('return', cfg['dir'], self.check_moved, cfg['fast_rate'], now)
+        elif step == 'return':
+            self._touch(now)
+        elif step == 'touch':
+            if not tripped:
+                self._finish('not_found', out)
+                return
+            self.last_trip = self.move['trip']
+            self._touch_event(out)
+            self.touches.append(self.last_trip)
+            if len(self.touches) < gate['touches']:
+                self._retreat(now)
+                return
+            ordered = sorted(self.touches)
+            self.median = ordered[len(ordered) // 2]
+            self.spread = ordered[-1] - ordered[0]
+            self._set_pos(pos + cfg['stop'] - self.median)
+            if gate['max_spread'] and self.spread > gate['max_spread']:
+                self.fail = 'spread'
+                self._finish('not_found', out)
+                return
+            self._found()
+            self._backoff(now, out)
+        elif step == 'backoff':
+            self._finish('arrived', out)
+
+    def _touch(self, now):
+        cfg = self.cfg
+        self.pass_ = len(self.touches) + 1
+        self._search('touch', cfg['dir'], 2 * cfg['retouch'], cfg['rate'], True, now)
+
+    def _retreat(self, now):
+        cfg = self.cfg
+        past = (round(self.board.pos[self.joint]) - self.last_trip) * cfg['dir']
+        self._move('retreat', -cfg['dir'], max(past, 0) + cfg['retouch'], cfg['fast_rate'], now)
+
+    def _backoff(self, now, out):
+        """To exactly stop - dir x backoff."""
+        cfg = self.cfg
+        delta = cfg['stop'] - cfg['dir'] * cfg['backoff'] - round(self.board.pos[self.joint])
+        if delta:
+            self._move('backoff', 1 if delta > 0 else -1, abs(delta), cfg['rate'], now)
+        else:
+            self._finish('arrived', out)
+
+    def _touch_event(self, out):
+        if self.trace:
+            out.append(p.format_event(p.TOUCH, **{'pass': self.pass_}, pos=self.last_trip,
+                                      how='gate'))
 
 
 def new_rng(seed=None):

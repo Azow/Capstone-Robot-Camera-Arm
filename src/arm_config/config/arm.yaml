@@ -30,7 +30,9 @@
 #   drivers       Octopus slot (Driver n), TMC5160 or TMC2209, run current in mA RMS, and
 #                 invert_dir. Every driver on a joint gets the same current (D-12). The first
 #                 driver's slot carries the joint's endstop.
-#   homing        optional (D-38, D-36): HOME <joint> finds a hard stop by StallGuard: TMC5160
+#   homing        optional. Two methods: method: stall (the default, below) or method: gate
+#                 (further down).
+#                 method: stall (D-38, D-36): HOME <joint> finds a hard stop by StallGuard: TMC5160
 #                 drivers (StallGuard2 over SPI, no DIAG jumper) or one TMC2209 (StallGuard4
 #                 over UART, its DIAG jumper fitted as a backstop). Units are the joint's.
 #                 Sequence: clearance away from the stop -> first search at fast_speed ->
@@ -65,11 +67,40 @@
 #       current_ma  driver current while homing (up to the run current)
 #     arm_config refuses a retouch (at speed) or clearance (at fast_speed) shorter than the
 #     blind distance: ramp + settle + learn/filter/confirm readings.
+#                 method: gate (D-40): HOME <joint> finds where an optical gate on the joint's
+#                 endstop connector trips (a small tab on the joint passes through its slot).
+#                 Runs at the normal current, any driver. Sequence: if the gate starts
+#                 blocked, move off the tab (-direction, at most flag_width) -> first search
+#                 at fast_speed -> `touches` x (back off past the gate by retouch, approach at
+#                 speed) -> the median trip is gate_at -> move to gate_at - direction x
+#                 backoff. Each trip slows down after it, so the tab is passed a little.
+#       method      gate
+#       direction   +1 / -1, the way the joint turns to reach the gate
+#       fast_speed  the first search
+#       speed       the touches (the accurate approaches)
+#       accel       ramp at both ends of every move
+#       search      longest first search (a little over one turn); no gate by then =
+#                   FAULT HOME_FAILED no_gate
+#       gate_at     the joint's position where the gate trips, approached in `direction`
+#                   (from the calibration tool; 0 until then)
+#       flag_width  a little more than the angle the tab blocks the gate for. Still blocked
+#                   after moving this far = FAULT HOME_FAILED gate_stuck: usually
+#                   gate_blocked_reads is wrong, or the gate is unplugged
+#       backoff     homing ends at gate_at - direction x backoff, clear of the gate
+#       touches, retouch, max_spread   as for stall (retouch: backed off past the trip)
+#     No sgt, current_ma, drop, filter, confirm, learn, clearance or stop_at.
 #
 # TEMPORARY: THETA, YAW and PITCH are continuous for testing.
+# THETA, YAW and PITCH home to optical gates (D-40): their gate_at values are placeholders
+# until the calibration tool measures them.
 
 full_steps_per_rev: 200
 lens: lens.yaml                  # same directory
+
+# Every optical gate (homing method: gate, D-40) is the same part, so one setting: what the
+# Console's ENDSTOPS shows on a gate's pin with its slot BLOCKED, 1 or 0. Restart arm_bridge
+# after changing it (no reflash). Wrong = homing fails with "gate never cleared".
+gate_blocked_reads: 1            # CHECK with ENDSTOPS (HESAI A110: usually 1)
 
 # Live jogging's limits, on the CAMERA rather than the joints (docs/controller_jog_plan.md,
 # "Camera-frame limits"). speed = full stick, accel = how fast that speed is reached or left.
@@ -110,6 +141,21 @@ joints:
     transmission: {motor_teeth: 20, joint_teeth: 360}
     drivers:
       - {name: THETA, slot: 7, type: TMC5160, run_current_ma: 2000, invert_dir: false}
+    # Theta homes CLOCKWISE seen from the top (direction -1: the URDF axis is +z) to its
+    # optical gate on DIAG7 (PG15; remove Driver7's DIAG jumper), D-40. Starting GUESSES.
+    homing:
+      method: gate
+      direction: -1
+      fast_speed: 0.5            # rad/s
+      speed: 0.1
+      accel: 2.0
+      search: 6.6                # a little over one turn
+      gate_at: 0.0               # PLACEHOLDER until the calibration tool measures it
+      flag_width: 0.3            # GUESS: a little more than the tab's angle
+      backoff: 0.02
+      touches: 3
+      retouch: 0.05
+      max_spread: 0.003          # 0.17 deg
   Z:
     # RatRig / LDO 57STH86-3004A NEMA 23, 345 oz-in, 3.0 A rated (the 5160's 0.075 ohm sense
     # resistor tops out near 2.4 A RMS). Two motors, one driver each. GT2 belt, 20-tooth
@@ -203,6 +249,21 @@ joints:
     transmission: {motor_teeth: 20, joint_teeth: 277}
     drivers:
       - {name: YAW, slot: 3, type: TMC2209, run_current_ma: 1100, invert_dir: false}
+    # Yaw homes CLOCKWISE seen from the top (direction -1: the URDF axis is +z) to its
+    # optical gate on DIAG3 (PG11; remove Driver3's DIAG jumper), D-40. Starting GUESSES.
+    homing:
+      method: gate
+      direction: -1
+      fast_speed: 0.5            # rad/s
+      speed: 0.1
+      accel: 4.0
+      search: 6.6                # a little over one turn
+      gate_at: 0.0               # PLACEHOLDER until the calibration tool measures it
+      flag_width: 0.3            # GUESS: a little more than the tab's angle
+      backoff: 0.02
+      touches: 3
+      retouch: 0.05
+      max_spread: 0.003          # 0.17 deg
   PITCH:
     # 17HS4401 NEMA 17s, 1.5 A rated. GT2 120-tooth pulleys on the pitch shaft (McMaster
     # 3764N123 size), 2MGT 16-tooth motor pulleys (McMaster 3684N11). The CAD has TWO pitch
@@ -220,6 +281,21 @@ joints:
     transmission: {motor_teeth: 16, joint_teeth: 120}
     drivers:
       - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1500, invert_dir: false}
+    # Pitch homes CAMERA DOWN (direction -1: + tilts the camera up) to its optical gate on
+    # DIAG2 (PG10; remove Driver2's DIAG jumper), D-40. Starting GUESSES.
+    homing:
+      method: gate
+      direction: -1
+      fast_speed: 0.5            # rad/s
+      speed: 0.1
+      accel: 4.0
+      search: 3.5                # about Pitch's whole travel (-1.57..1.57) and a margin
+      gate_at: 0.0               # PLACEHOLDER until the calibration tool measures it
+      flag_width: 0.3            # GUESS: a little more than the tab's angle
+      backoff: 0.02
+      touches: 3
+      retouch: 0.05
+      max_spread: 0.003          # 0.17 deg
   FOCUS:
     # Lens focus ring, rad; 0 = the infinity stop, + toward close focus (lens.yaml).
     # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A

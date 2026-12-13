@@ -31,8 +31,8 @@ They can be the same Windows machine. Background and design decisions:
 4. **Tools > Manage Libraries**: install **TMCStepper** (by teemuatlut), version **0.7.3**.
 
 ### A2. Open the sketch
-Open `firmware/arm_firmware/arm_firmware.ino` from the repo. The whole firmware is that one
-file; `build_opt.h` next to it must stay in the same folder.
+Open `firmware/arm_firmware_v3/arm_firmware_v3.ino` from the repo. The whole firmware is that
+one file; `build_opt.h` next to it must stay in the same folder.
 
 ### A3. Tools menu settings
 
@@ -112,18 +112,30 @@ python3 -m serial.tools.miniterm /dev/ttyACM0 --eol LF -e
 ```
 Type each command and press Enter. Exit with **Ctrl+]**.
 
+The firmware holds no motor settings until the PC sends them (from
+`src/arm_config/config/arm.yaml`). Until then, `DRIVERS`, `ENABLE` and `SPIN` answer
+`NOT_CONFIGURED`. Step 3 sends the settings by hand. In another WSL terminal, print the
+lines to paste:
+```bash
+cd ~/capstone_ws && source install/setup.bash && ros2 run arm_config arm_config_board_lines
+```
+
 | Step | Type | Expect |
 |---|---|---|
 | 1 | `PING` | `- OK q=64` |
 | 2 | `INFO` | `... sysclk=180000000 ...` |
-| 3 | turn **motor power on**, then `DRIVERS` | one `DRIVER ... ok` line per driver (6) |
-| 4 | `ENABLE` | `- OK ...`; all motors hold and resist turning |
-| 5 | `SPIN YAW 3200 400` | Yaw makes one turn (about 8 s) |
-| 6 | `DISABLE` | motors go limp (support Z first) |
+| 3 | paste all the `arm_config_board_lines` lines | `- OK` to each; `COMMIT` answers `- OK ... drivers=7` |
+| 4 | turn **motor power on**, then `DRIVERS` | one `DRIVER ... ok` line per driver (7) |
+| 5 | `ENABLE` | `- OK ...`; all motors hold and resist turning |
+| 6 | `SPIN YAW 3200 400` | Yaw makes one turn (about 8 s) |
+| 7 | `DISABLE` | motors go limp (support Z first) |
 
 - Run `DRIVERS` again whenever motor power has been off: the drivers forget their settings.
-- `ENABLE` / `DISABLE` switch every motor at once.
-- To test another joint, use `SPIN <THETA|Z|R|YAW|PITCH> <steps> [steps/s]`. Negative steps reverse.
+- `ENABLE` / `DISABLE` switch every motor at once. On the bench build they also take joint
+  names (`ENABLE YAW`), to power only the motor under test; see firmware/README.md.
+- To test another joint, use `SPIN <THETA|Z|R|YAW|PITCH|FOCUS> <steps> [steps/s]`. Negative steps reverse.
+- The board keeps the pasted settings until it is reset. After changing a slot, current,
+  microsteps or `invert_dir` in arm.yaml, reset the board and paste again.
 - **Close miniterm before step C3.** Only one program can have the port open at a time.
 
 ### C3. Run the arm from ROS
@@ -132,7 +144,7 @@ cd ~/capstone_ws
 source install/setup.bash
 ros2 launch camera_path_ik preview.launch.py arm:=serial port:=/dev/ttyACM0
 ```
-RViz and the path editor open. In the editor's **Arm** row:
+RViz and the path editor open. In the editor's **Arm** bar:
 1. The status should no longer say **Not connected**. If it does, see Troubleshooting.
 2. **Put the arm in its home position by hand:** Theta 0, **Z at the bottom**, **R fully in**,
    Yaw 0, Pitch 0.
@@ -155,11 +167,11 @@ The solid arm in RViz is where the board is. The see-through ghost is the previe
 |---|---|
 | No `/dev/ttyACM0` | Run `usbipd attach` again (C1). Check the BOOT0 jumper is off and the board was reset. |
 | `Permission denied` on the port | B3 not done, or WSL not restarted since. |
-| Arm row says **Not connected** | miniterm still open, board not attached, or wrong `port:=`. |
+| Arm bar says **Not connected** | miniterm still open, board not attached, or wrong `port:=`. |
 | `INFO` clock isn't 180000000 | Tell the firmware team (clock setup issue). |
 | `DRIVERS` says `NO ANSWER` | Motor power off, wrong mode jumpers under the driver (SPI for Driver4–7, UART for Driver1–3), or the driver isn't seated. |
-| A joint moves the wrong way | Note which one. Firmware fix: `invert_dir` in the Settings section of `firmware/arm_firmware/arm_firmware.ino`, then re-flash. |
-| A joint moves the wrong distance | `steps_per_unit` in `src/arm_bridge/config/arm.yaml` (placeholders for now). Change it and relaunch; no re-flash needed. |
+| A joint moves the wrong way | Note which one. Fix: flip `invert_dir` on that joint's driver in `src/arm_config/config/arm.yaml`, then reset the board and relaunch; no re-flash needed. |
+| A joint moves the wrong distance | `steps_per_unit` in `src/arm_config/config/arm.yaml`. Change it and relaunch; no re-flash needed. |
 | The arm stops mid-move | The watchdog stops the arm if the PC goes quiet for 250 ms (a USB hiccup). Clear fault, then Set home here again. |
 | Arduino IDE can't find the board to upload | BOOT0 fitted and reset pressed? Board not attached to WSL (`usbipd detach --hardware-id 0483:5740`)? |
 
@@ -177,12 +189,13 @@ Flash
 Bench (miniterm)
 [ ] PING replied
 [ ] INFO sysclk = ____________
-[ ] DRIVERS: THETA __  Z1 __  Z2 __  R __  YAW __  PITCH __   (ok / NO ANSWER)
-[ ] SPIN works:  THETA __  Z __  R __  YAW __  PITCH __        (y / n / not tried)
+[ ] COMMIT answered OK drivers=7
+[ ] DRIVERS: THETA __  Z1 __  Z2 __  R __  YAW __  PITCH __  FOCUS __   (ok / NO ANSWER)
+[ ] SPIN works:  THETA __  Z __  R __  YAW __  PITCH __  FOCUS __       (y / n / not tried)
 [ ] Z1 and Z2 turn the same way           (y / n)
 
 ROS
-[ ] Arm row connected
+[ ] Arm bar connected
 [ ] Set home here OK
 Jog checks (asked vs. measured, direction right?):
   THETA  asked ______  moved ______  dir ok? __

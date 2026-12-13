@@ -23,17 +23,22 @@ motor drivers and power, and the ROS bridge that connects them to `camera_path_i
 camera_path_editor ──PathTable──> camera_path_ik (IK + playback)
                                         │ joint commands (rad / m)
                                         ▼
-                                  arm_bridge (new ROS 2 node, Python, src/)
-                                        │ USB serial: timed move segments (steps)
+                                  arm_bridge (ROS 2 node, Python, src/)
+                                        │ USB serial: driver table and limits at connect,
+                                        │ then timed move segments (steps)
                                         ▼
-                       Octopus (STM32F446) firmware (new, firmware/)
+                       Octopus (STM32F446) firmware (firmware/arm_firmware_v3/)
                                         │ STEP/DIR + SPI/UART driver config
                                         ▼
-                     6 drivers ──> 6 stepper motors (Theta, Z x2, R, Yaw, Pitch)
+                     7 drivers ──> stepper motors (Theta, Z1, Z2, R, Yaw, Pitch, Focus)
                                         │
                                         ▼ actual step positions reported back
                                   arm_bridge ──/joint_states──> robot_state_publisher ──> RViz
 ```
+
+`arm_config` (`src/arm_config/config/arm.yaml`, `lens.yaml`) is the one copy of the hardware
+config. The URDF, `camera_path_ik`, and `arm_bridge` read it on the PC, and `arm_bridge` sends
+the driver table to the board when it connects (D-39).
 
 The PC does all the "smart" work (paths, IK, timing). The board only executes timed joint
 moves safely: step generation, driver setup, homing, limits, stopping.
@@ -44,12 +49,17 @@ moves safely: step generation, driver setup, homing, limits, stopping.
 capstone_ws/
 ├── docs/                       <- this file and other design docs
 ├── firmware/                   <- Arduino sketch for the Octopus (not built by colcon)
+│   └── arm_firmware_v3/        <- the board firmware, protocol v3
 └── src/                        <- ROS 2 packages (built by colcon)
-    ├── arm_description_v2/
-    ├── camera_path_editor/
-    ├── camera_path_ik/
-    ├── camera_path_interfaces/
-    └── arm_bridge/             <- NEW: serial link between ROS and the firmware
+    ├── arm_bench/              <- bench motor tester: speed/accel, focus stall, homing tabs
+    ├── arm_bridge/             <- serial link between ROS and the firmware
+    ├── arm_config/             <- the hardware config: arm.yaml and lens.yaml
+    ├── arm_description/        <- the v1 arm URDF, kept but not the current arm
+    ├── arm_description_v2/     <- the current arm URDF (camera_arm_v2.urdf.xacro)
+    ├── arm_teleop/             <- live jogging from a game controller or keyboard pad
+    ├── camera_path_editor/     <- the path editor GUI
+    ├── camera_path_ik/         <- IK and path playback (ik_node)
+    └── camera_path_interfaces/ <- messages, services and the camera_path_topics names
 ```
 
 ---
@@ -69,6 +79,7 @@ capstone_ws/
 | D-07 | Line-based text protocol with sequence numbers | Decided |
 | D-08 | Host computer: the team's WSL laptop | Decided |
 | D-09 | `ik_node` hands the bridge the whole timed path; the bridge streams it | Decided |
+| D-39 | One source of truth for hardware config: `arm_config` owns the yaml; the board gets its driver table at connect | Decided |
 
 **D-01: Custom firmware with a serial protocol.**
 micro-ROS only changes how the board talks to the PC; step generation, driver setup and
@@ -85,7 +96,10 @@ The Arduino framework (STM32duino) is easy to start with, and the `TMCStepper` l
 supports both the TMC5160 and TMC2209. The firmware started as a PlatformIO project with PC
 unit tests and a simulator, copied into an Arduino sketch for flashing (D-34). On 2026-11-07
 that was replaced by a single sketch, `firmware/arm_firmware/arm_firmware.ino` (plus
-`build_opt.h` for the 12 MHz crystal), edited and flashed directly in Arduino IDE.
+`build_opt.h` for the 12 MHz crystal), edited and flashed directly in Arduino IDE. On
+2026-11-22 a protocol v3 sketch, `firmware/arm_firmware_v3/`, was added beside it: it takes
+the driver table from arm.yaml, sent by `arm_bridge`. On 2026-12-11, with v3 running on the
+arm, the v2 sketch was removed.
 *Consequences:* STM32duino's generic F446ZE board with our own clock setup and pin map. No PC
 build of the firmware any more: no C++ unit tests and no `arm:=sim`; the Python fake board
 (`arm:=fake`) is the stand-in for the board. Setup details: `firmware/README.md`.
@@ -110,10 +124,11 @@ would stutter or jerk on every pause.
   reports it, instead of jumping when the next segment arrives.
 
 **D-06: Steps on the board, units on the PC.**
-The firmware only knows steps, step limits and homing settings. `arm_bridge` holds
-steps-per-radian / steps-per-meter per joint in a YAML config.
-*Why:* motors and transmissions aren't chosen yet (D-14, D-15), so these numbers will change
-often. Editing a config file and restarting a node is much faster than re-flashing. (The
+The firmware only knows steps, step limits and homing settings. `arm_bridge` converts units
+with each joint's steps per unit, which `arm_config` computes from microsteps and
+transmission in `arm.yaml` (D-39).
+*Why:* the motor and transmission numbers change as the hardware is measured (D-14, D-15).
+Editing a config file and restarting a node is much faster than re-flashing. (The
 board could easily do the math itself; this is about convenience, not processing load.)
 *Example:* 200 steps/rev × 16 microsteps × 5:1 gearbox = 16,000 steps per joint turn
 = 2,546 steps/rad, so Theta = 0.5 rad is sent as 1,273 steps.
@@ -122,6 +137,8 @@ board could easily do the math itself; this is about convenience, not processing
 - Soft limits are needed on the board for safety (in steps) and on the PC for IK (in rad/m).
   To keep one source of truth, `arm_bridge` sends the step limits to the board when it
   connects, and the board refuses motion until it has them.
+- The board also gets its driver table at connect (D-39), so the firmware holds no
+  per-driver settings either.
 
 **D-07: Line-based text protocol with sequence numbers.**
 One command per line, plain text (`HOME`, `SEG ...`, `STATUS`, `STOP`, `ENABLE`), so anyone
@@ -167,11 +184,29 @@ any USB pause would empty the board's queue.
 - Play, Pause and the slider stay preview-only. Running the real arm is a separate
   Run on arm / Stop arm control, so scrubbing never moves hardware.
 - Before a path, the bridge moves the arm from where it is to the path's first point, timed
-  from per-joint speed and acceleration limits in its config.
+  from per-joint speed and acceleration limits in `arm.yaml`.
 - With hardware (or the fake board) attached, RViz's main arm shows the board's reported
   position and the preview is drawn as a see-through ghost arm.
 - There are no encoders. The "position" the board reports is the steps it has sent, not a
   measurement. Missed steps (stall, collision) are not detected (D-29 deferred).
+
+**D-39: One source of truth for hardware config.**
+Built 2026-11-22 (`docs/source_of_truth_plan.md`); proven on the arm with protocol v3 on 2026-12-11.
+The `arm_config` package (`src/arm_config/`) owns `config/arm.yaml` and `config/lens.yaml`.
+The URDF (`camera_arm_v2.urdf.xacro`, in `arm_description_v2`) takes each joint's type, limits
+and velocity from `arm.yaml`. The firmware holds no motor config: only pins, sense resistors
+and timing. When it connects, `arm_bridge` sends the driver table (`DRIVER` for each driver,
+then `COMMIT`) and `LIMITS` (protocol v3, section 4). The board keeps every driver disabled
+and refuses motion until it has the table. After the first `COMMIT` the table is fixed until
+the board is reset. Driver slots are in the config too; the firmware keeps only the pin map
+for each slot. Topic names are defined once, in the `camera_path_topics` module.
+*Consequences:*
+- Changing a microstep count, current, slot, gear ratio or limit means editing only
+  `arm.yaml`, then restarting `arm_bridge`.
+- A change to the driver table (slot, type, current, microsteps, `invert_dir`) also needs a
+  board reset. No reflashing.
+- `ros2 run arm_config arm_config_show` prints the derived values, so a change can be checked
+  before it is run.
 
 ### Hardware: drivers, motors, power
 
@@ -187,7 +222,7 @@ any USB pause would empty the board's queue.
 | D-17 | Z is driven by a belt and pulley system | Decided |
 | D-34 | Board: BTT Octopus with the STM32F446ZE; flashed from Arduino IDE with STM32CubeProgrammer | Decided |
 | D-35 | Lens focus is a sixth motor axis, set from the camera-to-focus-point distance | Decided |
-| D-37 | 1/16 microstepping with interpolation to 1/256 on every driver; SpreadCycle on Theta/Z/R, StealthChop on Yaw/Pitch/Focus | Decided (for now) |
+| D-37 | Microsteps per joint in arm.yaml (1/16; Theta 1/8), interpolation to 1/256 on every driver; SpreadCycle on Theta/Z/R, StealthChop on Yaw/Pitch/Focus | Decided (for now) |
 
 **D-34: STM32F446 board, flashed from Arduino IDE.**
 The team switched from the Octopus Pro v1.1 (STM32H723) to an Octopus with the STM32F446ZE
@@ -195,7 +230,7 @@ The team switched from the Octopus Pro v1.1 (STM32H723) to an Octopus with the S
 by the team's driver test sketch that ran on it. The board is flashed from a different computer
 with Arduino IDE and STM32CubeProgrammer (USB DFU with the BOOT0 jumper, or SWD).
 *Consequences:*
-- The firmware is the Arduino sketch `firmware/arm_firmware/` (D-02).
+- The firmware is the Arduino sketch `firmware/arm_firmware_v3/` (D-02).
 - The firmware starts at 0x08000000: flashing replaces BTT's SD-card bootloader.
 - The 50 kHz step interrupt has 3600 CPU cycles per tick at 180 MHz (was 8000 on the H723).
   ⚠ Verify on the board that a full-speed move with all 7 drivers keeps up.
@@ -207,7 +242,7 @@ slot pins.
 *Consequences:*
 - ⚠ Verify: each Octopus slot has mode jumpers under the driver (SPI vs UART). They must be
   set per slot to match the driver in it.
-- 6 drivers used, out of the board's 8 slots: 2 spare.
+- 7 drivers used, out of the board's 8 slots: Driver0 is spare.
 
 **D-12: Dual-motor Z.**
 Both Z motors get the exact same step commands from the firmware, so they move as one joint.
@@ -235,24 +270,18 @@ Every driver runs from 24 V. This replaced the earlier plan of 48 V for Theta/Z1
 The main 24 V input also powers the board's logic (MCU), so cutting the 24 V supply resets
 the board and loses its homed position. Matters for the e-stop (D-30).
 
-**D-14 / D-15: Motors and transmissions.** All motors chosen 2026-11-07 (Theta and R
-transmissions still TBD). Run currents (in the firmware sketch) are
-about 70-75% of rated; hold current is half of run.
+**D-14 / D-15: Motors and transmissions.** The motor models, ratings, run and hold currents,
+microsteps and transmissions live in `src/arm_config/config/arm.yaml`, with each joint's motor
+and rating in its comment. Do not copy them here; change them there.
+Run currents are about 70-75% of rated; hold current is half of run.
 ⚠ Verify: the NEMA 23's 3.0 A is listed by resellers as "peak"; if it is the amplitude rather
 than RMS, 2.0 A RMS is near its limit, so watch motor temperature.
 
-| Joint | Motor | Rated current | Step angle | Microsteps | Transmission | Steps per unit |
-|---|---|---|---|---|---|---|
-| Theta | StepperOnline 23HS22-2804S NEMA 23, 1.26 N·m (178 oz-in), 0.9 Ω, 2.5 mH | 2.8 A (run 2.0 A RMS) | 1.8° | 8 | Gear: 20-tooth motor gear to a 360-tooth ring, 18:1 | 4583.7 per rad |
-| Z1 / Z2 | RatRig / LDO NEMA 23 (57STH86-3004A), 345 oz-in | 3.0 A (run 2.0 A RMS) | 1.8° | 16 | TBD (arm.yaml guesses GT2, 20-tooth pulley) | TBD per m |
-| R | Lin Engineering X5718-077-20 NEMA 23, 467 oz-in, 2.3 Ω, bipolar | 2.0 A (run 1.5 A RMS) | 1.8° | 16 | TBD (arm.yaml guesses GT2, 20-tooth pulley) | TBD per m |
-| Yaw | 17HS4401 NEMA 17, 40 N·cm | 1.5 A (run 1.1 A RMS) | 1.8° | 16 | GT3 belt: 20-tooth motor pulley (McMaster 3764N128) to a 277-tooth ring, 13.85:1 | 7053.7 per rad |
-| Pitch | 2x 17HS4401 NEMA 17 (one per side) | 1.5 A (run 1.1 A RMS) | 1.8° | 16 | GT2 belts: 16-tooth motor pulleys (McMaster 3684N11) to 120-tooth pulleys on the shaft, 7.5:1 | 3819.7 per rad |
-| Focus | NEMA 14 (Amazon B0FHHS5T9M), 28.2 mm body, 12 N·cm | 0.6 A (run 0.45 A RMS) | 1.8° | 16 | 0.8 module gears: 60-tooth brass (McMaster 2664N467) to the lens gear, ~108 teeth (estimated), ~1.8:1 | ~916.7 per rad of the ring |
-
-Yaw, Pitch and Focus come from the CAD (tooth counts measured from the exported meshes) and
-the McMaster part numbers; the Theta ring has ~355 teeth at 3 mm pitch (motor pulley TBD). ⚠
-Verify: the lens gear's tooth count, and how the two Pitch motors are driven (one driver or
+Transmission status: Theta is measured; Yaw and Pitch come from the CAD (tooth counts measured
+from the exported meshes) and the McMaster part numbers; Focus's lens gear tooth count is
+estimated; the Z and R belts are guesses. Their values are marked `GUESS`, `ESTIMATED` or
+`MEASURE` in the yaml.
+⚠ Verify: the lens gear's tooth count, and how the two Pitch motors are driven (one driver or
 two, D-10).
 
 **D-17: Belt-driven Z.**
@@ -264,13 +293,13 @@ The camera has a manual cine prime: a 7Artisans "Dream" T1.5 (the CAD shows the 
 35/50/75 mm all have a 300° focus throw with hard stops and 0.8 module gears). A NEMA 14 on
 the follow-focus mount turns the focus ring through a gear. There is no zoom.
 *Consequences:*
-- Focus is joint 6, `FOCUS`, on Driver1 (TMC2209, 24 V). Protocol v2 (section 4) adds it to
-  every position list.
+- Focus is joint 6, `FOCUS`, on Driver1 (TMC2209, 24 V). Protocol v3 (section 4) carries it in
+  every position list (FOCUS was added in v2).
 - The PC owns the lens model, like every other unit conversion (D-06):
-  `camera_path_ik/config/lens.yaml` turns camera-to-focus-point distance into a ring angle
+  `src/arm_config/config/lens.yaml` turns camera-to-focus-point distance into a ring angle
   (rad, 0 at the infinity stop). It starts as an ideal model (angle ∝ 1/distance) and is
   replaced by measured points once the real lens is calibrated; nothing else changes.
-  `arm_bridge/config/arm.yaml` turns ring angle into motor steps (gear ratio).
+  `src/arm_config/config/arm.yaml` turns ring angle into motor steps (gear ratio).
 - camera_path_ik sends focus as a joint named `Focus` alongside the URDF joints; it is not in
   the URDF.
 - Points closer than the lens's minimum focus distance are clamped to the close stop and
@@ -282,17 +311,19 @@ the follow-focus mount turns the focus ring through a gear. There is no zoom.
 
 **D-37: Microstepping and chopper modes.**
 Priorities: speed and torque first, then smoothness and noise (vibration shows in the footage).
-- **1/16 microsteps on every driver.** The firmware sends at most 40000 steps/s per joint
-  (50 kHz tick), which is 750 RPM at 1/16, about as fast as a stepper keeps useful torque.
-  Finer settings would make the firmware the speed limit (1/32: 375 RPM). Microstepping
-  level barely changes torque at speed.
-- **Interpolation on** (`intpol`): each driver smooths every 1/16 step into 1/256 steps
-  using the timing of the previous step. 1/256 smoothness at 1/16 step rates. It doesn't
-  change the coil current, so torque is unchanged; the motor lags its step input by at most
-  one 1/16 step.
+- **1/16 microsteps on most joints; Theta is 1/8.** Microsteps are set per joint in
+  `src/arm_config/config/arm.yaml` (`microsteps:`), and every driver on a joint uses that value.
+  At 1/16 the firmware sends at most 40000 steps/s per joint (50 kHz tick), which is 750 RPM,
+  about as fast as a stepper keeps useful torque. Finer settings would make the firmware the
+  speed limit (1/32: 375 RPM). Microstepping level barely changes torque at speed. Theta's
+  18:1 gear already gives fine steps, and 1/8 doubles its speed cap (2026-11-14).
+- **Interpolation on** (`intpol`, set in the firmware for every driver): each driver smooths
+  every microstep into 1/256 steps using the timing of the previous step. 1/256 smoothness at
+  1/16 step rates. It doesn't change the coil current, so torque is unchanged; the motor lags
+  its step input by at most one 1/16 step.
 - **SpreadCycle on Theta, Z, R** (TMC5160): full torque at all speeds and the best response
   to load changes; Z holds the arm against gravity. Hiss when stopped is electrical noise,
-  not vibration.
+  not vibration. The firmware sets this for every TMC5160 (`configure5160()`), not per joint.
 - **StealthChop on Yaw, Pitch, Focus** (TMC2209): nearly silent and very smooth when slow,
   which is what the camera sees. It loses torque under hard acceleration and at high speed,
   and tunes itself on its first moves (`pwm_autoscale`), so make the first moves after power-up
@@ -302,9 +333,10 @@ Priorities: speed and torque first, then smoothness and noise (vibration shows i
 - These match each chip's power-up default, so nothing changes from earlier firmware except
   interpolation, which is now set explicitly.
 
-**D-16: Slot assignment.** Coded in Section 1 of `firmware/arm_firmware/arm_firmware.ino`
-(`kDrivers`, `kJoints`), pins in its Section 2. Each switch is on the STOP_n that matches its
-joint's slot.
+**D-16: Slot assignment.** Set in `src/arm_config/config/arm.yaml` (each joint's `drivers:`),
+which `arm_bridge` sends to the board when it connects (protocol v3); pins are in Section 2
+of `firmware/arm_firmware_v3/arm_firmware_v3.ino`. Each switch is on the STOP_n that matches
+its joint's slot.
 
 | Slot | Joint | Driver | Supply | Mode jumper | Homing input |
 |---|---|---|---|---|---|
@@ -330,20 +362,23 @@ there, flash over SWD with "connect under reset" (or use USB DFU).
 
 | ID | Decision | Status |
 |---|---|---|
-| D-20 | Every axis homes to a physical switch (no sensorless homing) | Superseded for Z and R by D-38 |
+| D-20 | Every axis homes to a physical switch (no sensorless homing) | Superseded for Z and R by D-38; holds for Theta, Yaw, Pitch (D-40) |
 | D-21 | Z has a single homing switch | Superseded by D-38 (Z homes by stall) |
 | D-22 | Homing order: R, Z, Theta, Yaw, Pitch | Superseded by D-26 |
-| D-23 | Switches are optical endstops (slotted optical gates) | Decided |
-| D-24 | Optical endstop wiring and polarity | Proposed |
-| D-25 | Homing direction: Z homes up, R homes outward; Theta/Yaw/Pitch defined later | Superseded for Z and R by D-38 (Z up, R **in**) |
+| D-23 | Switches are optical endstops (slotted optical gates) | Decided; Theta, Yaw, Pitch only (D-40) |
+| D-24 | Optical endstop wiring and polarity | Wiring decided (D-40); polarity set in arm.yaml (`gate_blocked_reads`), to check with `ENDSTOPS` |
+| D-25 | Homing direction: Z homes up, R homes outward; Theta/Yaw/Pitch defined later | Superseded for Z and R by D-38 (Z up, R **in**); Theta/Yaw/Pitch decided in D-40 |
 | D-26 | Homing order: Pitch, Yaw, Theta, Z, R | Decided |
 | D-27 | Startup procedure: arm placed in its rest position before homing | Decided |
-| D-28 | Long "half-vane" flags so each sensor tells which side of home it's on | Proposed |
+| D-28 | Long "half-vane" flags so each sensor tells which side of home it's on | Superseded by D-40 (small tabs) |
 | D-29 | StallGuard as a backup stop during homing | Deferred (later quality-of-life feature) |
 | D-36 | Focus homes by stall detection into the lens's infinity stop (exception to D-20) | Built with D-38's sequence (2026-12-08), untested on the lens |
 | D-38 | Z and R home by StallGuard2 into hard stops: Z up to its top stop, R in to fully retracted; one joint at a time, chosen by hand; stall = a drop from the learned free-running reading; fast search then slow touches | Decided (2026-12-08); built, untested on the arm |
+| D-40 | Theta, Yaw and Pitch home to optical gates with small tabs: Theta and Yaw clockwise seen from the top, Pitch camera down; one joint at a time; one polarity setting for every gate | Decided (2026-12-12); built, untested on the arm |
 
 **D-20: Switches on every axis.**
+*Status (2026-12-12):* Z and R home by stall instead (D-38), Focus too (D-36); Theta, Yaw
+and Pitch home to optical gates (D-40).
 Replaces the earlier idea of using StallGuard (sensorless) on Yaw/Pitch.
 *Consequences:*
 - ⚠ Verify: on the Octopus, "DIAG" jumpers connect each driver's stall output to the matching
@@ -363,6 +398,9 @@ Assumed homing pulled the arm in and down. Replaced once we decided the arm star
 rest position (D-27) and homes outward from it.
 
 **D-23: Optical endstops.**
+*Status (2026-12-12):* used on Theta, Yaw and Pitch (D-40): HESAI A110 modules (the
+RAMPS-style slotted gate, ~3 mm slot, 5 V). Each trip is caught by the step interrupt and
+the joint slows down past it, which a small tab allows.
 A slotted optical gate: an infrared beam across a slot, broken by a flag (a thin tab) fixed
 to the moving part. No contact, so no wear, and the trigger point repeats well.
 *Consequences:*
@@ -375,7 +413,13 @@ to the moving part. No contact, so no wear, and the trigger point repeats well.
 - Theta: if it can rotate far enough for the flag to reach the gate from both sides,
   homing must always approach from the same side (D-25).
 
-**D-24: Optical endstop wiring and polarity (proposed).**
+**D-24: Optical endstop wiring and polarity.**
+*Status (2026-12-12):* the Octopus DIAG0–7 connectors are 3-pin (5 V, GND, signal; PG6, PG9,
+PG10–PG15), the pins are 5 V tolerant, and the firmware pulls them up (so an unplugged gate
+reads 1). Wiring: D-40. The blocked level is not known yet, so it is a setting:
+`gate_blocked_reads` in arm.yaml, one value for every gate (they are the same part), sent at
+connect. Gates are read only while homing: a tab passing a gate during a path is not a fault
+(the joints are continuous for now), so the last bullet below is not built.
 Optical endstop modules have 3 wires (power, ground, signal), unlike 2-wire mechanical switches.
 - ⚠ Verify: the voltage on the Octopus endstop connector's power pin (3.3 V or 5 V), that
   our modules work at that voltage, and that their signal won't exceed what the STM32 input
@@ -387,6 +431,8 @@ Optical endstop modules have 3 wires (power, ground, signal), unlike 2-wire mech
 - Firmware treats "triggered" outside of homing as a fault and stops.
 
 **D-25: Homing direction per joint (partly decided).**
+*Status (2026-12-12):* Z and R: D-38. Theta and Yaw home clockwise seen from the top, Pitch
+camera down (D-40); with one small tab, Theta always approaches its gate from the same side.
 - **Z homes up.** Z rests at its bottom-out (lowest) position. Its gate is a short distance
   above that, so homing moves Z up until the beam breaks.
 - **R homes outward.** R rests fully retracted; its gate is a short distance out, so homing
@@ -542,6 +588,51 @@ StallGuard2 says the motor stalled. The stop is the joint's position (`stop_at` 
 - D-27's rest position still holds; R's clearance move goes outward, so R must not start
   against its outer stop.
 
+**D-40: Theta, Yaw and Pitch home to optical gates (2026-12-12).**
+Each has a slotted optical gate (D-23) and a **small tab** on the moving part (not D-28's
+half-vanes). Homing finds where the gate trips; that is the joint's `gate_at`.
+- **Directions:** Theta and Yaw home **clockwise seen from the top**, Pitch **camera down**.
+  Both are `direction: -1` (the URDF axes: Theta and Yaw +z, so + is counterclockwise;
+  Pitch + tilts the camera up).
+- **One joint at a time** from the editor's Home ▾ menu (`HOME <joint>`), like D-38. No
+  "Home all".
+- **Wiring:** each gate on its joint's first slot's DIAG connector, matching 5 V / GND /
+  signal: Theta → DIAG7 (PG15), Yaw → DIAG3 (PG11), Pitch → DIAG2 (PG10). Remove the DIAG
+  jumpers under Driver7, Driver3 and Driver2 (with one fitted, the driver's DIAG output
+  fights the gate). Focus keeps its jumper on Driver1 (D-36); Z and R use none.
+- **Polarity:** one top-level arm.yaml setting, `gate_blocked_reads: 1|0`, for every gate:
+  what `ENDSTOPS` shows with a slot blocked. Changing it needs only an arm_bridge restart.
+- **Sequence** (arm.yaml `homing:` with `method: gate`): if the gate starts blocked, move
+  off the tab (`-direction`, at most `flag_width`) → a fast search toward the gate at
+  `fast_speed`, at most `search` (a little over a turn; Pitch its travel) → `touches` (3) ×
+  (back off past the trip by `retouch`, approach at `speed`) → position = `gate_at` at the
+  **median** trip; touches spread more than `max_spread` = `HOME_FAILED reason=spread` →
+  move to `gate_at − direction × backoff`, clear of the gate. Each trip is noted by the step
+  interrupt at the step it happens, then the joint slows to a stop past it.
+- **Protocol:** `HOMECFG` (as D-38; `stop_pos` = `gate_at`, `clearance` = `flag_width`) then
+  `HOMEGATE <joint> <blocked 0|1> <touches> <max_spread>` instead of `HOMESG`. `HELLO`
+  reports `homing=stall,gate`; arm_bridge doesn't offer gate homing on older firmware.
+  Failures: `no_gate` (never tripped), `gate_stuck` (never cleared: the wrong
+  `gate_blocked_reads`, an unplugged gate, or `flag_width` too small), `gate_wide` (the
+  polarity check: after the first trip the board moves on away from the gate by 2 ×
+  `flag_width`, which must read clear; "blocked" that wide means the wrong polarity and a
+  trip on the tab's far edge), `spread`.
+- **Gate positions** come from arm_bench's calibration (Speed / accel tab, Calibrate box,
+  built 2026-12-12, untested on the arm): it measures `gate_at` and `steps_per_unit` and
+  shows them as YAML to paste into arm.yaml (it never writes arm.yaml). Until then
+  `gate_at` is 0.
+*Consequences and limits:*
+- Homing runs at the normal current with any driver: no StallGuard settings.
+- A wrong `gate_blocked_reads` fails as `gate_stuck` when the joint starts off the tab,
+  and as `gate_wide` when it starts on it (2026-12-12: the polarity check). Still check the
+  polarity with `ENDSTOPS` before the first homing.
+- The polarity check moves away from the gate by 2 × `flag_width` (0.6 rad with the
+  starting 0.3): Pitch needs that much room above its gate.
+- With one small tab, a joint that starts just past its gate (in the homing direction) turns
+  almost a full turn to find it. Pitch can't turn a full turn: it must start above its gate
+  (D-27's rest position). Cable wrap is not considered yet.
+- Gates are not watched outside homing (D-24).
+
 ### Safety
 
 | ID | Decision | Status |
@@ -605,16 +696,19 @@ completes.
 
 ---
 
-## 4. Serial protocol (v2)
+## 4. Serial protocol (v3)
 
-The commands between `arm_bridge` and the board (D-07). `arm_bridge/protocol.py` and the
-firmware must both follow this section; the fake board (`arm_bridge/fake_board.py`)
-implements it in Python so the bridge can be tested without hardware.
+The commands between `arm_bridge` and the board (D-07). This is protocol v3 (`proto=3` in
+`HELLO`), the sketch `firmware/arm_firmware_v3/`. The board holds no driver table until the PC
+sends one (`DRIVER`, `COMMIT`; D-39). `arm_bridge/protocol.py` and the firmware must both
+follow this section; the fake board (`arm_bridge/fake_board.py`) implements it in Python so
+the bridge can be tested without hardware.
 
 ### Framing
 
-- ASCII text, one message per line, ending in `\n` (`\r\n` also accepted). At most 120
-  characters. Fields are separated by single spaces.
+- ASCII text, one message per line, ending in `\n` (`\r\n` also accepted). A request is at
+  most 120 characters (the board answers a longer one with `BAD_ARGS`); replies and events
+  can be longer. Fields are separated by single spaces.
 - **Request:** `<seq> <COMMAND> [args...]`. `seq` is a positive integer the PC increases by
   one per request. When typing by hand, `seq` can be left out; the reply then uses `-`.
 - **Reply:** exactly one per request, echoing its `seq`:
@@ -631,7 +725,7 @@ implements it in Python so the bridge can be tested without hardware.
 
 - Positions are absolute **steps** from home, as signed 32-bit integers, in joint order
   `THETA Z R YAW PITCH FOCUS`. Z is one value; the board steps both Z motors (D-12). v2
-  added `FOCUS` (D-35); v1 had the first five.
+  added `FOCUS` (D-35) and v3 the driver table (D-39); v1 had the first five joints.
 - A segment is `SEG <dur_us> <theta> <z> <r> <yaw> <pitch> <focus>`: move every joint in a straight
   line (constant speed) from where the previous segment ended to these targets, over
   `dur_us` microseconds. The bridge sends the path's points (one every 20 ms) as segments.
@@ -653,32 +747,38 @@ implements it in Python so the bridge can be tested without hardware.
 | `HOMING` | Homing one joint (`HOME`, D-38). Accepts `STOP`, `STATUS`, `PING`. |
 | `FAULT` | Something went wrong that needs `CLEAR`. Clears `homed`. |
 
-Flags reported alongside: `limits` (limits received since `HELLO`), `homed`, `enabled`.
-Motion (`SEG`, `GO`) needs all three. `homed` = every joint's position is known: from
-`HOME` (that joint) or `SETPOS` (all of them). `DISABLE`, `FAULT` and the bring-up moves
-(`SPIN`) forget them all.
+Flags reported alongside: `configured` (a driver table committed, `COMMIT`), `limits` (limits
+received since `HELLO`), `homed`, `enabled`. Motion (`SEG`, `GO`) needs the last three.
+`homed` = every joint's position is known: from `HOME` (that joint) or `SETPOS` (all of
+them). `DISABLE`, `FAULT` and the bring-up moves (`SPIN`) forget them all.
 
 ### Commands
 
 | Command | Does | OK reply adds |
 |---|---|---|
-| `HELLO` | Start of a session: stops any motion, clears the queue and the limits. Sent on connect. | `proto=2 fw=<version> queue=<slots> max_rate=<steps/s>` |
+| `HELLO` | Start of a session: stops any motion, clears the queue, the limits, `HOMECFG`/`HOMESG`/`HOMEGATE` and any uncommitted `DRIVER` rows. A committed driver table stays (until reset). Sent on connect. | `proto=3 fw=<version> queue=64 max_rate=40000 max_spin_rate=20000 watchdog_ms=250 min_seg_us=1000 max_seg_us=1000000 min_stall_ma=50 configured=0\|1 homing=stall,gate joints=THETA,Z,R,YAW,PITCH,FOCUS` (the board's caps, read by the PC instead of a copy in its own config; `fw` is the sketch's version; `homing=`: the methods `HOME` offers, `stall` HOMECFG/HOMESG (D-38) and `gate` HOMECFG/HOMEGATE (D-40); 0.8 and older report `homing=stall`) |
+| `DRIVER <name> <joint> <slot> <5160\|2209> <invert 0\|1> <current_ma> <microsteps>` | Adds one driver to the pending table (up to 8 rows, after `HELLO`; D-39). `name`: 1..7 letters or digits, unique. `joint`: one of the six. `slot`: 0..7 (the Octopus driver slot). `current_ma`: 50..2400 for a TMC5160, 50..1750 for a TMC2209 (run current). `microsteps`: a power of two, 1..256. Each row is checked alone; the table as a whole is checked at `COMMIT`. IDLE or FAULT only. | |
+| `COMMIT <count>` | Checks the pending table and applies it. `count` must equal the number of `DRIVER` rows; no slot or name twice; every joint has a driver; drivers on one joint share `current_ma` and `microsteps`. Applying it sets up the driver pins and objects. Every driver stays off until `COMMIT`. After the first `COMMIT` the table is fixed until reset: an identical table commits OK again (a reconnect), a different one gets `BAD_STATE`. A `COMMIT` with a count or check error clears the pending rows: send them all again. IDLE or FAULT only. | `drivers=<n>` |
 | `LIMITS <joint> <min> <max> <max_rate>` | Soft limits in steps and top speed in steps/s for one joint (D-06). Needed for all 6 joints before motion. `max_rate` can't exceed the board's `max_rate`. | |
 | `ENABLE` / `DISABLE` | All drivers on / off. `DISABLE` clears `homed` (motors can move unpowered; Z falls, D-31). | |
-| `HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff> <clearance> <retouch>` | A joint's homing moves (D-38), in steps: `dir` ±1 toward the stop, `rate` the touches' and `fast_rate` the search's steps/s (≤ `max_spin_rate`), `accel` steps/s², `search` steps at most, `stop_pos` the position at the stop, `backoff`/`clearance`/`retouch` steps. The joint's drivers must be all TMC5160 or one TMC2209. Forgotten at `HELLO`, like `LIMITS`. v3 boards that report `homing=stall` in `HELLO`. | |
-| `HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches> <max_spread>` | Its stall detector (D-38): `sgt` TMC5160 SGT −64..63 or TMC2209 SGTHRS 0..255 (the DIAG backstop), `current_ma` while homing (up to the run current), `drop_pct` 0..90 (0 = backstop only), `filter` 1..8 readings averaged, `confirm` 1..8 averages below, `learn` 1..64 readings for the baseline, `touches` 0..5, `max_spread` steps (0 = no check). Forgotten at `HELLO`. | |
-| `HOME <joint> [TRACE]` | Homes one joint (D-38). IDLE, motors on, `LIMITS`, its `HOMECFG` and `HOMESG` sent (`touches` > 0 needs `retouch` > 0). Replies at once; finishes with `! HOMED`, `! STOPPED` (after `STOP`) or `! FAULT code=HOME_FAILED`. `TRACE` adds `! SG` per reading and `! TOUCH` per stop. The other joints keep their positions. No watchdog while homing: every move of it ends by itself. | |
+| `HOMECFG <joint> <dir> <rate> <fast_rate> <accel> <search> <stop_pos> <backoff> <clearance> <retouch>` | A joint's homing moves (D-38), in steps: `dir` ±1 toward the stop, `rate` the touches' and `fast_rate` the search's steps/s (≤ `max_spin_rate`), `accel` steps/s², `search` steps at most, `stop_pos` the position at the stop, `backoff`/`clearance`/`retouch` steps. For a gate (D-40) `stop_pos` is where the gate trips and `clearance` the most the tab can block it. Forgotten at `HELLO`, like `LIMITS`. v3 boards that report `homing=` in `HELLO`. | |
+| `HOMESG <joint> <sgt> <current_ma> <drop_pct> <filter> <confirm> <learn> <touches> <max_spread>` | Its stall detector (D-38): `sgt` TMC5160 SGT −64..63 or TMC2209 SGTHRS 0..255 (the DIAG backstop), `current_ma` while homing (up to the run current), `drop_pct` 0..90 (0 = backstop only), `filter` 1..8 readings averaged, `confirm` 1..8 averages below, `learn` 1..64 readings for the baseline, `touches` 0..5, `max_spread` steps (0 = no check). The joint's drivers must be all TMC5160 or one TMC2209. Makes the joint stall-home. Forgotten at `HELLO`. | |
+| `HOMEGATE <joint> <blocked 0\|1> <touches> <max_spread>` | Makes the joint home to the optical gate on its STOP pin instead (D-40): `blocked` is the pin's level with the tab in the gate (arm.yaml `gate_blocked_reads`), `touches` 0..5, `max_spread` steps. Any driver. A later `HOMESG` switches back. Forgotten at `HELLO`. Boards that report `gate` in `homing=`. | |
+| `HOME <joint> [TRACE]` | Homes one joint (D-38, or D-40 to a gate). IDLE, motors on, `LIMITS`, its `HOMECFG` and `HOMESG` or `HOMEGATE` sent (`touches` > 0 needs `retouch` > 0). Replies at once; finishes with `! HOMED`, `! STOPPED` (after `STOP`) or `! FAULT code=HOME_FAILED`. `TRACE` adds `! SG` per reading and `! TOUCH` per stop. The other joints keep their positions. No watchdog while homing: every move of it ends by itself. | |
 | `SETPOS <theta> <z> <r> <yaw> <pitch> <focus>` | Declares the current position of every joint and sets `homed` ("Set home here", for the joints with no homing). A joint `HOME` found stays found only if its value is unchanged. IDLE only. | |
 | `SEG <dur_us> <6 targets>` | Queue one segment. | |
 | `GO` | Start playing the queue. | |
 | `END` | No more segments in this run. | |
 | `STOP` | Clear the queue and ramp down to a stop; `! STOPPED` when still. Never refused. | |
-| `STATUS` | Report the state. | `state=<S> homed=0/1 enabled=0/1 limits=0/1 pos=<6 comma-separated> seg=<seq of the segment playing, or 0> found=<6 x 0/1: position from HOME>` |
+| `STATUS` | Report the state. | `state=<S> configured=0/1 homed=0/1 enabled=0/1 limits=0/1 pos=<6 comma-separated> seg=<seq of the segment playing, or 0> found=<6 x 0/1: position from HOME>` |
 | `CLEAR` | `FAULT` → `IDLE`. | |
 | `PING` | Nothing (keeps the watchdog fed). | |
 
-Bring-up commands (`INFO`, `DRIVERS`, `ENDSTOPS`, `SPIN`) stay for hand testing in `IDLE`;
-the bridge doesn't use them. The bench build (`BENCH_TESTS 1`) adds `STALLSEEK` for
+Bring-up commands (`HELP`, `INFO`, `DRIVERS`, `ENDSTOPS`, `SPIN`) stay for hand testing in
+`IDLE`. `HELP` lists them on the board. `DRIVERS` (write each driver's current and microsteps,
+check it answers) is the one `arm_bridge` sends, before every `ENABLE`; the fake board answers
+it `BAD_CMD`, which the bridge accepts. `ENDSTOPS` prints each joint's endstop input once a
+table is committed, else `STOP_0..STOP_7`. The bench build (`BENCH_TESTS 1`) adds `STALLSEEK` for
 arm_bench's focus stall test (D-36), and `SGSCAN <joint> <steps> <rate> <accel> <current_ma>
 <sgt> <stop 0|1>` for its Homing tab: a plain move streaming `! SG` (with `stop 1` it stops at
 the backstop), ending with `! SCANNED joint= pos= moved= hard=0/1`; the joint is no longer
@@ -694,34 +794,54 @@ power**, so a bench test can power only the motor under test:
 
 The run build has none of this; the bridge doesn't use it.
 
+### Connect sequence
+
+`arm_bridge` (`_connect` in `arm_bridge/bridge.py`) runs these in order and stops at the first
+error:
+
+1. `HELLO`. `proto` must be in `protocol.SUPPORTED_PROTOCOLS` (3); every cap must be present;
+   `min_seg_us` and `max_seg_us` must equal the protocol's; `joints` (if sent) must be the six
+   in order.
+2. `DRIVER` once per driver, in `arm.yaml` order, then `COMMIT <count>`. `BAD_STATE` means the
+   board already holds a different table: reset it.
+3. `LIMITS` for each joint. A joint's top speed must not exceed the board's `max_rate`.
+4. `HOMECFG` and `HOMESG` for each joint with a `homing:` block, if `HELLO` said
+   `homing=stall` (else the bridge logs that it can't home and the joints use Set home here).
+   The homing speeds must not exceed `max_spin_rate`.
+
+Power is separate: `ENABLE` (after `DRIVERS`, see the bring-up commands) turns the drivers on.
+To set the board up by hand, `ros2 run arm_config arm_config_board_lines` prints the same
+`DRIVER`, `COMMIT`, `LIMITS`, `HOMECFG` and `HOMESG` lines (with `-` for the seq) for pasting
+into a serial terminal after `HELLO`.
+
 ### Errors
 
 | Code | When |
 |---|---|
-| `BAD_CMD` | Unknown command |
-| `BAD_ARGS` | Wrong number of arguments or not a number |
-| `BAD_STATE` | Not allowed in the current state (e.g. `SEG` while `HOMING`) |
+| `BAD_CMD` | Unknown command, or a bring-up command while not `IDLE` |
+| `BAD_ARGS` | Wrong number of arguments or not a number; a bad `DRIVER` or `COMMIT` value or table; a line over 120 characters |
+| `BAD_STATE` | Not allowed in the current state (e.g. `SEG` while `HOMING`); `COMMIT` with a different table than the committed one; `HOME` before its `HOMECFG`/`HOMESG` |
+| `NOT_CONFIGURED` | No driver table committed yet (`COMMIT`). Checked before the state and the other checks. Returned by `LIMITS`, `ENABLE`, `HOMECFG`, `HOMESG`, `HOME`, `SETPOS`, `SEG`, `GO`, and the bring-up `DRIVERS` and `SPIN` (bench: `SGSCAN`, `STALLSEEK`). Always works, before COMMIT too: `HELLO`, `STOP`, `STATUS`, `CLEAR`, `PING`, and `DRIVER`, `COMMIT`, `DISABLE` (IDLE or FAULT) and `END` (IDLE or RUNNING). `INFO`, `ENDSTOPS` and `HELP` work before COMMIT too, in IDLE only. |
 | `NO_LIMITS` | Motion before `LIMITS` for every joint |
 | `NOT_HOMED` | Motion before homing (D-33) |
 | `DISABLED` | Motion with the drivers off |
 | `QUEUE_FULL` | `SEG` with no free slot |
 | `OUT_OF_LIMITS` | A segment target is outside a joint's limits |
 | `TOO_FAST` | A segment needs a joint faster than its `max_rate` |
-| `NOT_IMPLEMENTED` | Command exists in the spec but not in this firmware yet |
-| `NO_ANSWER` | `HOME`: a driver of the joint didn't answer (motor power off?) |
+| `NO_ANSWER` | A driver didn't answer: `HOME` (motor power off?), or `DRIVERS` (some drivers) |
 
 ### Events
 
 | Event | Meaning |
 |---|---|
 | `! DONE` | Queue finished after `END`; now `IDLE`. |
-| `! STOPPED` | Finished ramping down after `STOP`; now `IDLE`. |
+| `! STOPPED` | Finished ramping down after `STOP`; now `IDLE`. (`STOP` while already `IDLE` sends it at once.) |
 | `! UNDERRUN` | Queue ran empty without `END`; ramped down; now `IDLE`. |
 | `! WATCHDOG` | No message from the PC for 250 ms while moving; ramped down; now `IDLE`. |
-| `! HOMED joint=<J> pos=<steps> searched=<steps> touches=<offsets from the median, or -> spread=<steps> hard=<n> base=<n> noise=<n>` | Homing finished: the joint's position now, how far the fast search went, each touch's offset from the median, their spread, how many stops the backstop caught (not the drop), and the last learned baseline and noise (−1: none). |
-| `! FAULT code=<CODE> [key=value...]` | Entered `FAULT`. `HOME_FAILED` adds `joint=`, `reason=` `no_stall` (nothing within `search`, or a touch went `2 × retouch`), `spread` (touches beyond `max_spread`), `low_baseline` (free-running reading under 30: raise `sgt`), `no_answer` (a driver went quiet) or `diag_high` (TMC2209 DIAG high before any stall), and `pass=` (0 = the fast search), `searched=`, `spread=`, `base=`, `noise=`. |
+| `! HOMED joint=<J> pos=<steps> searched=<steps> touches=<offsets from the median, or -> spread=<steps> hard=<n> base=<n> noise=<n>` | Homing finished: the joint's position now, how far the fast search went, each touch's offset from the median, their spread, how many stops the backstop caught (not the drop), and the last learned baseline and noise (−1: none; always for a gate, which also has `hard=0`). For a gate, each touch is the position where it tripped. |
+| `! FAULT code=<CODE> [key=value...]` | Entered `FAULT`. `HOME_FAILED` adds `joint=`, `reason=` `no_stall` (nothing within `search`, or a touch went `2 × retouch`), `spread` (touches beyond `max_spread`), `low_baseline` (free-running reading under 30: raise `sgt`), `no_answer` (a driver went quiet) or `diag_high` (TMC2209 DIAG high before any stall); for a gate (D-40) `no_gate` (it never tripped within `search`, or a touch went `2 × retouch`), `gate_stuck` (it never cleared within `clearance`, or still blocked after a retreat: wrong `gate_blocked_reads`?) or `gate_wide` (read blocked through the 2 × `clearance` check behind the first trip: wrong `gate_blocked_reads`); and `pass=` (0 = the fast search), `searched=`, `spread=`, `base=`, `noise=`. |
 | `! SG pass=<n> pos=<steps> sg=<reading[,second driver]> base=<n> thr=<n>` | `HOME … TRACE` / `SGSCAN`: one StallGuard reading (`base`/`thr` −1 while learning, and in scans). |
-| `! TOUCH pass=<n> pos=<steps> how=drop\|hard` | `HOME … TRACE`: where a pass stopped and what caught it. |
+| `! TOUCH pass=<n> pos=<steps> how=drop\|hard\|gate` | `HOME … TRACE`: where a pass stopped and what caught it (`gate`: where the gate tripped; no `! SG` for gates). |
 
 ### Watchdog
 
@@ -732,15 +852,20 @@ While `RUNNING`, any received line feeds the watchdog (not while `HOMING`, D-38)
 ### Example run
 
 ```
-> 1 HELLO                          < 1 OK q=64 proto=2 fw=0.4 queue=64 max_rate=40000
-> 2 LIMITS THETA -20000 20000 8000 < 2 OK q=64     (and the other 5 joints)
-> 7 ENABLE                         < 7 OK q=64
-> 8 HOME Z                         < 8 OK q=64
+> 1 HELLO                          < 1 OK q=64 proto=3 fw=0.8 queue=64 max_rate=40000 max_spin_rate=20000 watchdog_ms=250 min_seg_us=1000 max_seg_us=1000000 min_stall_ma=50 configured=0 homing=stall joints=THETA,Z,R,YAW,PITCH,FOCUS
+> 2 DRIVER THETA THETA 7 5160 0 2000 8 < 2 OK q=64     (and 6 more DRIVER lines, from arm.yaml)
+> 9 COMMIT 7                        < 9 OK q=64 drivers=7
+> 10 LIMITS THETA -200000000 200000000 39933 < 10 OK q=64     (and the other 5 joints)
+> 11 HOMECFG Z 1 3200 8000 40000 64000 36000 400 0 1600 < 11 OK q=64
+> 12 HOMESG Z 0 1600 40 3 2 16 3 40 < 12 OK q=64
+> 13 ENABLE                         < 13 OK q=64
+> 14 HOME Z                         < 14 OK q=64
                                    < ! HOMED joint=Z pos=35600 searched=35984 touches=-8,0,16 spread=24 hard=0 base=229 noise=10
-> 9 SEG 400000 1200 0 0 0 0 4000   < 9 OK q=63     (move to the path's start)
-> 10 SEG 20000 1215 3 0 0 0 3990   < 10 OK q=62    (path points...)
-> 40 GO                            < 40 OK q=34
-> 41 STATUS                        < 41 OK q=34 state=RUNNING ... seg=9
+> 15 SETPOS 0 35600 0 0 0 4000      < 15 OK q=64     (the other joints: "Set home here"; now homed)
+> 16 SEG 400000 1200 35600 0 0 0 4000 < 16 OK q=63  (move to the path's start)
+> 17 SEG 20000 1215 35603 0 0 0 3990 < 17 OK q=62   (path points...)
+> 40 GO                            < 40 OK q=62
+> 41 STATUS                        < 41 OK q=62 state=RUNNING configured=1 homed=1 enabled=1 limits=1 pos=... seg=16 found=0,1,0,0,0,0
    ... SEG / STATUS until the path is sent ...
 > 900 END                          < 900 OK q=20
                                    < ! DONE
@@ -752,30 +877,34 @@ While `RUNNING`, any received line feeds the watchdog (not while `HOMING`, D-38)
 
 Each step is testable on its own before the next. Status in brackets.
 
-1. **Board bring-up:** USB serial, clock check (`INFO`). [code written, compiles; not yet
-   tested on the board]. No LED blink: the Octopus status LED pin (PA13) is also the SWD
-   debug pin. Ported to the F446 (D-34); compiles in Arduino IDE, not yet run on it.
+1. **Board bring-up:** USB serial, clock check (`INFO`). [v3 has run on the arm (2026-12-11),
+   so USB serial and the protocol work; the clock check (`INFO`) is not recorded separately].
+   No LED blink: the Octopus status LED pin (PA13) is also the SWD debug pin. Ported to the
+   F446 (D-34); compiles in Arduino IDE.
 2. **Driver communication:** read back the version register from every TMC5160 and
    TMC2209 (`DRIVERS`). Proves the jumpers and wiring before anything moves.
-   [code written, not yet tested]
+   [v3 has run on the arm (2026-12-11). The bridge sends `DRIVERS` before each `ENABLE`, but
+   no separate read-back check is recorded]
 3. **One motor spins** from a serial command (`SPIN`). [code written, not yet tested]
 4. **All axes in sync,** including both Z motors, through a timer interrupt and segment queue.
-   [code written: protocol v1 and a 50 kHz Bresenham step generator, in
-   `firmware/arm_firmware/arm_firmware.ino`. Unit-tested on the PC and run against
-   `arm_bridge` while the firmware was a PlatformIO project; those PC builds were removed
-   with D-02's revision. Not yet tested on the board]
+   [code written: protocol v1 and a 50 kHz Bresenham step generator, in the firmware sketch
+   (now `firmware/arm_firmware_v3/arm_firmware_v3.ino`). Unit-tested on the PC and run
+   against `arm_bridge` while the firmware was a PlatformIO project; those PC builds were
+   removed with D-02's revision. v3 has run on the arm (2026-12-11) with `arm_bridge`'s segments;
+   per-axis sync, including both Z motors, is not separately recorded]
 5. **Homing.** [Z, R and Focus by StallGuard (D-38, D-36): `HOMECFG`/`HOMESG`/`HOME
    <joint> [TRACE]` in `firmware/arm_firmware_v3`, fake board, bridge, the editor's Home ▾
    menu and arm_bench's Homing tab written and tested against the fake board; not yet run on
-   the arm. Theta, Yaw, Pitch: not yet]
+   the arm. Theta, Yaw, Pitch to optical gates (D-40): `HOMEGATE`, firmware 0.9, fake board
+   and bridge written and tested against the fake board; not yet run on the arm]
 6. **Safety:** `STOP`, watchdog, soft limits, e-stop input.
 7. **`arm_bridge`** package and the WSL usbipd / udev setup. [`arm_bridge` and the fake
    board written and tested against each other (`preview.launch.py arm:=fake`); udev rule
    not yet written]
 8. **Connect `camera_path_ik`:** send timed points; RViz shows the real positions.
    [done against the fake board (and the since-removed firmware simulator): `ik_node` publishes
-   `/camera_path/trajectory` (D-09), the editor panel has an Arm row, and a separate
-   Manual jogging window moves one joint at a time (`/arm/move_joint`)]
+   `/camera_path/trajectory` (D-09), the editor panel has an Arm row (now the Arm bar), and a
+   separate Manual jogging window moves one joint at a time (`/arm/move_joint`)]
 
 ---
 
@@ -787,9 +916,10 @@ Each step is testable on its own before the next. Status in brackets.
 | Q2 | Transmission for each joint | D-15 |
 | Q3 | How Z holds when unpowered (belt-driven): brake, worm gearbox, or counterbalance? (mechanical team) | D-31 |
 | Q4 | Add a physical e-stop? If so, what does it cut, and how is the board logic powered? | D-30 (deferred) |
-| Q5 | Can the mechanical team use half-vane flags (now only Theta, Yaw, Pitch)? | D-28 |
-| Q6 | Homing direction for Theta, Yaw, Pitch; can Theta reach its gate from both sides? | D-25 |
-| Q7 | Optical endstop model, supply voltage, and output when blocked | D-24 |
+| Q5 | ~~Can the mechanical team use half-vane flags?~~ No: small tabs (D-40) | D-28 |
+| Q6 | ~~Homing direction for Theta, Yaw, Pitch~~ Clockwise / camera down (D-40) | D-25 |
+| Q7 | Optical endstop output when blocked (HESAI A110, 5 V): check with `ENDSTOPS`, set `gate_blocked_reads` | D-24 |
+| Q11 | Where does each gate trip (`gate_at`) and what are the measured steps_per_unit? (the calibration tool) | D-40 |
 | Q8 | Confirm the ⚠ Verify items against the Octopus Pro manual and driver datasheets | D-10, D-13, D-20, D-24 |
 | Q9 | Which lens focal length do we have? Lens gear and motor pinion tooth counts? | D-35 |
 | Q10 | Where is Z's top hard stop (arm.yaml `stop_at`, now the soft max 0.45 m)? Which `sgt`, `drop`, speeds and current home Z, R and Focus reliably (arm_bench's Homing tab)? | D-38 |
@@ -817,3 +947,6 @@ Each step is testable on its own before the next. Status in brackets.
 | 2026-12-08 | Pitch and Focus swapped back to match the real wiring (Focus on Driver1, Pitch on Driver2; the 11-07 table had them the wrong way round). Focus's DIAG jumper and stall input move to Driver1 / STOP_1. |
 | 2026-12-08 | Z and R home by StallGuard2 into hard stops, Z up and R in, one joint at a time (D-38; supersedes D-20/D-21/D-25 for Z and R). Protocol: `HOMECFG`, `HOME <joint>`, `STATUS found=`, `HELLO homing=stall`, `NO_ANSWER`; no watchdog while homing. Firmware v3 0.7. |
 | 2026-12-08 | Stall detection made relative (learned baseline, drop, filter, confirm) with a fast search then 3 slow touches (median, spread check); Focus homing built on it (D-36). Protocol: `HOMECFG` reshaped (fast_rate, retouch; sgt/current moved), new `HOMESG`, `HOME <joint> TRACE`, bench `SGSCAN`; events `SG`, `TOUCH`, `SCANNED`; `HOMED`/`HOME_FAILED` fields. arm_bench Homing tab. Firmware v3 0.8. |
+| 2026-12-11 | Protocol v3 firmware proven on the arm; the v2 sketch `firmware/arm_firmware/` removed (its Pitch/Focus slots predated the 12-08 fix). `arm_bridge` and the fake board drop protocol v2. The driver table now lives only in arm.yaml (D-16). |
+| 2026-12-11 | Docs brought up to date with protocol v3 and arm_config: D-39 one source of truth for hardware config; section 4 is now v3 (DRIVER, COMMIT, NOT_CONFIGURED, HELLO caps, connect sequence); D-06, D-14, D-35, D-37, sections 1–2 updated. |
+| 2026-12-12 | Theta, Yaw and Pitch home to optical gates with small tabs, clockwise / camera down, one at a time (D-40; D-20, D-23, D-24, D-25, D-28 updated). Protocol: `HOMEGATE`, `HELLO homing=stall,gate`, `HOME_FAILED reason=no_gate\|gate_stuck\|gate_wide`. arm.yaml: `gate_blocked_reads`, `method: gate` blocks. Firmware v3 0.9. |

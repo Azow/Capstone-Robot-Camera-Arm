@@ -4,8 +4,16 @@ Lets arm_bridge (and RViz) run with no hardware. The simulation follows the
 protocol spec (docs/control_system_decisions.md, section 4): the queue, limits,
 GO/END, STOP with a ramp-down, the watchdog, and HOMECFG/HOME (stall homing, D-38): each
 homed joint has a pretend hard stop at its HOMECFG stop_pos, taking the board's counted
-position as the truth, and moves at the homing rate without ramps.
-It does not simulate missed steps, endstops or the drivers, except for the bench build's
+position as the truth, and moves at the homing rate without ramps. A joint with HOMEGATE
+(D-40) has a pretend optical gate instead: a tab that blocks it from stop_pos for
+`gate_width` steps in the homing direction, read with the pretend sensor's polarity
+`gate_level` (fake_homing.GateSim).
+Optionally (`far_stops`, `gate_periods`; the command line sets them from arm.yaml with
+pretend_world) a stall joint also has a hard stop at the other end of its travel, and a gate
+joint's tab comes round again every turn, so arm_bench's calibration (calibrate.py) can
+drive stop to stop and measure a full turn.
+It does not simulate missed steps, endstops (other than HOMEGATE's gates) or the drivers,
+except for the bench build's
 STALLSEEK (arm_bench's focus stall test): a pretend lens whose focus ring has hard stops
 FAKE_LENS_SPAN steps apart, with made-up StallGuard readings.
 
@@ -15,9 +23,8 @@ Run it, then point arm_bridge's `port` parameter at the link it prints:
 
 It can also be driven by hand: `picocom /tmp/fake_octopus`, then type `HELLO`.
 
-It speaks protocol v3 (firmware/arm_firmware_v3) by default: nothing moves until a driver
-table is committed (DRIVER ..., COMMIT n). `--proto 2` pretends to be firmware/arm_firmware
-(driver table compiled in).
+It speaks protocol v3 (firmware/arm_firmware_v3): nothing moves until a driver table is
+committed (DRIVER ..., COMMIT n).
 """
 
 import argparse
@@ -31,9 +38,9 @@ import tty
 from collections import deque
 
 from arm_bridge import protocol as p
-from arm_bridge.fake_homing import HomingSim, new_rng
+from arm_bridge.fake_homing import GateSim, HomingSim, new_rng
 
-FIRMWARE = {2: 'fake-0.5', 3: 'fake-0.8'}   # in step with the real sketches' versions
+FIRMWARE = 'fake-0.9'   # in step with the real sketch's version
 
 # The pretend lens for STALLSEEK: the ring's two hard stops are this many steps apart, a
 # little short of what arm_config's arm.yaml predicts (300 deg x 916.73 = 4800), so the test
@@ -41,7 +48,6 @@ FIRMWARE = {2: 'fake-0.5', 3: 'fake-0.8'}   # in step with the real sketches' ve
 # to find. The ring starts at the close-focus stop (FAKE_LENS_SPAN), where you'd put it by hand.
 FAKE_LENS_SPAN = 4650
 FOCUS = p.JOINTS.index('FOCUS')
-V2_FOCUS_RUN_CURRENT = 1000     # mA, FOCUS's current compiled into the v2 sketch
 MAX_CURRENT = {'5160': 2400, '2209': 1750}   # mA, as the v3 sketch's COMMIT checks
 STALL_IGNORE = 0.1               # s, as the sketch
 STALL_SAMPLE = 0.025             # s
@@ -51,12 +57,21 @@ class BoardSim:
     """The board's logic, with time passed in, so tests can run it without waiting."""
 
     def __init__(self, queue_size=64, max_rate=40000, watchdog=0.25, ramp_time=0.1,
-                 home_speedup=1.0, proto=p.PROTOCOL_VERSION, seed=None):
+                 home_speedup=1.0, seed=None, gate_level=1, gate_width=None, far_stops=None,
+                 gate_periods=None):
         """home_speedup: homing moves run this many times faster than their rate (tests).
-        seed: for the made-up StallGuard noise (tests)."""
-        self.proto = proto
-        self.pending = []                    # DRIVER rows since HELLO or COMMIT (v3)
-        self.drivers = None if proto >= 3 else []   # the committed table: (name, joint, ...)
+        seed: for the made-up StallGuard noise (tests). gate_level: what a pretend gate's pin
+        reads with its tab in it (the real part's polarity; HOMEGATE's blocked may differ).
+        gate_width: steps the tab blocks the gate for (default: half HOMECFG's clearance).
+        far_stops: joint index -> true step position of a hard stop on the side away from
+        the homing stop (default: none, the joint moves freely that way). gate_periods: joint
+        index -> true steps per turn: the gate's tab comes round again (default: one tab)."""
+        self.far_stops = dict(far_stops or {})
+        self.gate_periods = dict(gate_periods or {})
+        self.gate_level = gate_level
+        self.gate_width = gate_width
+        self.pending = []                    # DRIVER rows since HELLO or COMMIT
+        self.drivers = None                  # the committed table: (name, joint, ...)
         self.queue_size = queue_size
         self.max_rate = max_rate
         self.watchdog = watchdog
@@ -68,6 +83,7 @@ class BoardSim:
         self.found = [False] * len(p.JOINTS)   # position from HOME, since last lost
         self.home_cfg = {}                     # joint index -> HOMECFG values (dict)
         self.home_sg = {}                      # joint index -> HOMESG values (dict)
+        self.home_gate = {}                    # joint index -> HOMEGATE values (dict)
         self.true_off = [0.0] * len(p.JOINTS)  # pretend truth - counted position (slips)
         self.rng = new_rng(seed)
         self.enabled = False
@@ -133,21 +149,18 @@ class BoardSim:
         self.limits = {}
         self.home_cfg = {}
         self.home_sg = {}
+        self.home_gate = {}
         if self.state != p.FAULT:
             self.state = p.IDLE
-        values = {'proto': self.proto, 'fw': FIRMWARE[self.proto], 'queue': self.queue_size,
-                  'max_rate': self.max_rate}
-        if self.proto >= 3:
-            self.pending = []    # an uncommitted table; a committed one stays
-            values.update(max_spin_rate=20000, watchdog_ms=round(self.watchdog * 1000),
-                          min_seg_us=p.MIN_SEGMENT_US, max_seg_us=p.MAX_SEGMENT_US,
-                          min_stall_ma=50, configured=int(self.configured),
-                          homing='stall', joints=','.join(p.JOINTS))
-        return values
+        self.pending = []    # an uncommitted table; a committed one stays
+        return {'proto': p.PROTOCOL_VERSION, 'fw': FIRMWARE, 'queue': self.queue_size,
+                'max_rate': self.max_rate, 'max_spin_rate': 20000,
+                'watchdog_ms': round(self.watchdog * 1000), 'min_seg_us': p.MIN_SEGMENT_US,
+                'max_seg_us': p.MAX_SEGMENT_US, 'min_stall_ma': 50,
+                'configured': int(self.configured), 'homing': 'stall,gate',
+                'joints': ','.join(p.JOINTS)}
 
     def _cmd_driver(self, args, now, out):
-        if self.proto < 3:
-            return self._cmd_unknown(args, now, out)
         self._need_state(p.IDLE, p.FAULT)
         usage = 'DRIVER <name> <joint> <slot> <5160|2209> <invert 0|1> <current_ma> <usteps>'
         if len(args) != 7 or args[1].upper() not in p.JOINTS:
@@ -169,8 +182,6 @@ class BoardSim:
         self.pending.append((name, joint, slot, kind, invert, current, microsteps))
 
     def _cmd_commit(self, args, now, out):
-        if self.proto < 3:
-            return self._cmd_unknown(args, now, out)
         self._need_state(p.IDLE, p.FAULT)
         if len(args) != 1:
             raise _Refused(p.BAD_ARGS, 'COMMIT <driver count>')
@@ -254,14 +265,11 @@ class BoardSim:
         return p.JOINTS.index(args[0].upper())
 
     def _cmd_homecfg(self, args, now, out):
-        if self.proto < 3:
-            return self._cmd_unknown(args, now, out)
         self._need_configured()
         self._need_state(p.IDLE, p.FAULT)
         joint = self._joint_arg(args, 10, 'HOMECFG <joint> <dir> <rate> <fast_rate> <accel> '
                                 '<search> <stop_pos> <backoff> <clearance> <retouch>')
         direction, rate, fast, accel, search, stop, backoff, clearance, retouch = _ints(args[1:])
-        self._homing_kind(joint)
         if (direction not in (1, -1) or not 0 < rate <= 20000 or not 0 < fast <= 20000
                 or not 0 < accel <= 1000000 or search <= 0 or min(backoff, clearance,
                                                                   retouch) < 0):
@@ -269,11 +277,9 @@ class BoardSim:
                            'backoff/clearance/retouch >= 0')
         self.home_cfg[joint] = dict(dir=direction, rate=rate, fast_rate=fast, search=search,
                                     stop=stop, backoff=backoff, clearance=clearance,
-                                    retouch=retouch)
+                                    retouch=retouch, accel=accel)
 
     def _cmd_homesg(self, args, now, out):
-        if self.proto < 3:
-            return self._cmd_unknown(args, now, out)
         self._need_configured()
         self._need_state(p.IDLE, p.FAULT)
         joint = self._joint_arg(args, 9, 'HOMESG <joint> <sgt> <current_ma> <drop_pct> '
@@ -287,6 +293,19 @@ class BoardSim:
         self.home_sg[joint] = dict(sgt=sgt, current=current, drop=drop, filter=filt,
                                    confirm=confirm, learn=learn, touches=touches,
                                    max_spread=spread)
+        self.home_gate.pop(joint, None)   # the last of HOMESG/HOMEGATE decides the method
+
+    def _cmd_homegate(self, args, now, out):
+        """HOMEGATE <joint> <blocked 0|1> <touches> <max_spread>: home to an optical gate."""
+        self._need_configured()
+        self._need_state(p.IDLE, p.FAULT)
+        joint = self._joint_arg(args, 4, 'HOMEGATE <joint> <blocked 0|1> <touches> '
+                                '<max_spread>')
+        blocked, touches, spread = _ints(args[1:])
+        if blocked not in (0, 1) or not 0 <= touches <= 5 or spread < 0:
+            raise _Refused(p.BAD_ARGS, 'blocked 0 or 1, touches 0..5, max_spread >= 0')
+        self.home_gate[joint] = dict(blocked=blocked, touches=touches, max_spread=spread)
+        self.home_sg.pop(joint, None)
 
     def _check_can_home(self, joint):
         if not self.power[joint]:
@@ -301,19 +320,23 @@ class BoardSim:
         joint = p.JOINTS.index(args[0].upper())
         if not self._has_limits():
             raise _Refused(p.NO_LIMITS, 'send LIMITS for every joint first')
-        if joint not in self.home_cfg or joint not in self.home_sg:
-            raise _Refused(p.BAD_STATE, f'{p.JOINTS[joint]} needs HOMECFG and HOMESG')
-        if self.home_sg[joint]['touches'] and not self.home_cfg[joint]['retouch']:
+        method = self.home_sg.get(joint) or self.home_gate.get(joint)
+        if joint not in self.home_cfg or method is None:
+            raise _Refused(p.BAD_STATE, f'{p.JOINTS[joint]} needs HOMECFG and HOMESG or '
+                           'HOMEGATE')
+        if method['touches'] and not self.home_cfg[joint]['retouch']:
             raise _Refused(p.BAD_STATE, 'touches need retouch > 0')
         self._check_can_home(joint)
         self.state = p.HOMING
+        if joint in self.home_gate:
+            self.home_move = GateSim(self, joint, self.home_cfg[joint], self.home_gate[joint],
+                                     now, trace=len(args) == 2)
+            return
         self.home_move = HomingSim(self, joint, self.home_cfg[joint], self.home_sg[joint], now,
                                    trace=len(args) == 2)
 
     def _cmd_sgscan(self, args, now, out):
         """Bench build: a move streaming StallGuard readings (fake_homing.py)."""
-        if self.proto < 3:
-            return self._cmd_unknown(args, now, out)
         self._need_configured()
         self._need_state(p.IDLE)
         joint = self._joint_arg(args, 7, 'SGSCAN <joint> <steps> <rate> <accel> <current_ma> '
@@ -402,8 +425,7 @@ class BoardSim:
         # STOPPING: already ramping, it reports when still. FAULT: nothing moves.
 
     def _cmd_status(self, args, now, out):
-        configured = {'configured': int(self.configured)} if self.proto >= 3 else {}
-        return {'state': self.state, **configured,
+        return {'state': self.state, 'configured': int(self.configured),
                 'homed': int(self.homed), 'enabled': int(self.enabled),
                 'limits': int(self._has_limits()),
                 'pos': p.format_positions(round(v) for v in self.pos),
@@ -493,11 +515,11 @@ class BoardSim:
             raise _Refused(p.NOT_CONFIGURED, 'send the driver table (DRIVER ..., COMMIT) first')
 
     def focus_run_current(self):
-        """mA: the committed table's FOCUS current, or the v2 sketch's."""
+        """mA: the committed table's FOCUS current; 0 if it has no FOCUS."""
         for row in self.drivers or ():
             if row[1] == 'FOCUS':
                 return row[5]
-        return V2_FOCUS_RUN_CURRENT
+        return 0
 
     def _need_state(self, *states):
         if self.state not in states:
@@ -664,17 +686,46 @@ def serve(link, sim=None, period=0.002):
             os.remove(link)
 
 
+def pretend_world(config):
+    """far_stops and gate_periods (BoardSim) from an arm_config: each stall joint gets a
+    hard stop a little past its limit on the side away from its homing stop, and each
+    continuous gate joint's tab comes round every 2 pi. The truth is arm.yaml's numbers."""
+    far_stops, gate_periods = {}, {}
+    for j in config.joints:
+        if j.name not in p.JOINTS or j.homing is None:
+            continue
+        i = p.JOINTS.index(j.name)
+        spu = abs(j.steps_per_unit)
+        if j.homing.method == 'gate':
+            if j.continuous:
+                gate_periods[i] = round(2 * math.pi * spu)
+            continue
+        h = j.homing
+        lo, hi = j.limit_min, j.limit_max
+        other = lo if h.direction > 0 else hi
+        pad = 0.02 * (hi - lo)
+        far_stops[i] = j.to_steps(other - h.direction * pad)
+    return far_stops, gate_periods
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--link', default='/tmp/fake_octopus',
                         help='path of the symlink to the fake serial port')
-    parser.add_argument('--proto', type=int, choices=p.SUPPORTED_PROTOCOLS,
-                        default=p.PROTOCOL_VERSION,
-                        help='protocol to speak: 3 (arm_firmware_v3, default) or 2 (arm_firmware)')
+    parser.add_argument('--config', default=None,
+                        help="arm_config's arm.yaml, for the pretend far stops and gate turns "
+                             '(default: the installed one; "none": no far stops)')
     # Launched as a ROS node it also gets --ros-args ...; ignore those.
     args, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    far_stops = gate_periods = None
+    if args.config != 'none':
+        try:
+            import arm_config
+            far_stops, gate_periods = pretend_world(arm_config.load(args.config))
+        except Exception as e:   # noqa: BLE001 - the fake works without them
+            print(f'fake_board: no pretend far stops ({e})', file=sys.stderr)
     try:
-        serve(args.link, BoardSim(proto=args.proto))
+        serve(args.link, BoardSim(far_stops=far_stops, gate_periods=gate_periods))
     except KeyboardInterrupt:
         pass
 

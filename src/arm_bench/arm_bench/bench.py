@@ -9,7 +9,6 @@ counted from the lower end of the current joint's range (step 0 = the marker).
 
 import copy
 import math
-import os
 import time
 from dataclasses import asdict, replace
 
@@ -18,7 +17,7 @@ from arm_bridge import protocol as p
 from arm_bridge.bridge import ArmBridge
 from arm_bridge.link import LinkError
 
-from arm_bench import homing_tune, profile, results, stall
+from arm_bench import homing_tune, profile, results
 
 BOARD_MAX_RATE = 40000      # steps/s, the firmware's kMaxRate until HELLO says otherwise
 MAX_TEST_RATE = 38000       # steps/s; headroom for rounding to whole steps per segment
@@ -29,7 +28,6 @@ def motor_rev_s(joint, steps_s):
     return steps_s / joint.motor_steps_per_rev
 TEST_DONE = 'Test finished'
 DRIVERS_TIMEOUT = 3.0
-SEEK_SLACK = 5.0            # s past a stall seek's longest possible time before giving up
 
 
 def is_linear(joint):
@@ -68,8 +66,7 @@ def bench_config(config, board_max_rate=BOARD_MAX_RATE):
 
 class Bench:
 
-    def __init__(self, config, port, ranges_path, results_path, log=print,
-                 stall_path=None):
+    def __init__(self, config, port, ranges_path, results_path, log=print):
         self.arm_config = config                 # arm.yaml as written, for defaults
         self.board_max_rate = BOARD_MAX_RATE
         self.config = bench_config(config)
@@ -80,12 +77,6 @@ class Bench:
         self.ranges = results.load_ranges(ranges_path)
         self.test = None          # the test running or waiting for a verdict
         self.test_running = False
-        self.stall_path = stall_path or os.path.join(
-            os.path.dirname(os.path.abspath(results_path)), 'stall_results.csv')
-        self.seek = None          # stall seek in progress (dict)
-        self.seek_samples = []    # (t_s, steps, sg) of the latest seek
-        self.seek_sgthrs = None   # its threshold, for the graph
-        self.seek_result = None   # the latest seek's row (stall.FIELDS)
         self._disable_pending = False
         self.stale = set()        # joints switched off on their own: position unknown
         self.tune_run = None      # the Homing tab's latest run (homing_tune.Run)
@@ -118,25 +109,16 @@ class Bench:
 
     @property
     def max_spin_rate(self):
-        """steps/s, the board's cap for SPIN and STALLSEEK (from HELLO)."""
-        return self.bridge.caps.get('max_spin_rate', stall.MAX_RATE)
-
-    @property
-    def min_stall_current(self):
-        """mA, the lowest current STALLSEEK takes (from HELLO)."""
-        return self.bridge.caps.get('min_stall_ma', stall.MIN_CURRENT)
+        """steps/s, the board's cap for SPIN, SGSCAN and homing moves (from HELLO)."""
+        return self.bridge.caps.get('max_spin_rate', 20000)
 
     def disconnect(self):
         self.stop()
-        self.seek = None
         self.bridge.disconnect()
 
     def poll(self):
         """Call regularly while connected: streams segments, reads the status."""
-        if self.seek is not None:
-            # The board is busy with STALLSEEK, which any input aborts: no STATUS polls.
-            self._poll_seek()
-        elif self.connected:
+        if self.connected:
             self.bridge.poll()
             if self._disable_pending and not self.moving:
                 self._disable_pending = False
@@ -206,7 +188,7 @@ class Bench:
 
     @property
     def moving(self):
-        return (self.seek is not None or self.bridge.run is not None
+        return (self.bridge.run is not None
                 or self.sgt_search is not None
                 or self.board.get('state') in (p.RUNNING, p.STOPPING, p.HOMING))
 
@@ -279,10 +261,7 @@ class Bench:
         self.sgt_search = None
         if not self.connected:
             return
-        if self.seek is not None:
-            self._send_abort()
-        else:
-            self.bridge.stop()
+        self.bridge.stop()
 
     def emergency_stop(self):
         """Stop whatever is moving, then switch every driver off (Space in the window). The
@@ -292,15 +271,6 @@ class Bench:
         self._disable_pending = True
         self.stop()
         self.poll()
-
-    def _send_abort(self):
-        # STALLSEEK ends on any input; the board then runs the STOP too.
-        try:
-            self.bridge.link.send('STOP')
-        except LinkError as e:
-            self.log(f'Link failed: {e}')
-            self.seek = None
-            self.bridge.disconnect()
 
     # ----- range -------------------------------------------------------------
 
@@ -460,118 +430,13 @@ class Bench:
         if not self.test_running:
             self.test = None
 
-    def set_zero_here(self, joint_index):
-        """Call this joint's position step 0 (the stall test's zero: a hard stop)."""
-        steps = self.steps
-        if steps is None:
-            return False, 'Not connected'
-        steps[joint_index] = 0
-        reply = self._request('SETPOS', *steps)
-        if reply is None or not reply.ok:
-            return False, 'SETPOS refused' if reply else 'No connection'
-        self.stale.discard(joint_index)
-        self.bridge.poll()
-        return True, f'{self.config.joints[joint_index].name}: zero set here'
-
-    # ----- focus stall test (bench firmware's STALLSEEK) --------------------
-
-    def start_stall_seek(self, steps, rate, sgthrs, current_ma, record):
-        """Turn FOCUS up to `steps` (signed) at `rate` steps/s until StallGuard trips.
-        `record` is the start of the result row (speed etc., stall.FIELDS)."""
-        if not self.connected:
-            return False, 'Not connected'
-        if self.moving:
-            return False, 'Not while moving'
-        joint = [j.name for j in self.config.joints].index(stall.JOINT)
-        if not self.joint_on(joint):
-            return False, f'{stall.JOINT} is not powered'
-        if not self.position_known(joint):
-            return False, 'Set zero first (put the ring on a stop by hand)'
-        if steps == 0 or not 0 < rate <= self.max_spin_rate:
-            return False, f'Speed must be above 0 and at most {self.max_spin_rate} steps/s'
-        try:
-            seq = self.bridge.link.send('STALLSEEK', stall.JOINT, steps, rate, sgthrs,
-                                        current_ma)
-        except LinkError as e:
-            self.log(f'Link failed: {e}')
-            self.bridge.disconnect()
-            return False, 'Link failed'
-        self.seek = {'seq': seq, 'record': dict(record), 'start': self.steps[joint],
-                     'joint': joint, 'deadline': time.monotonic() + abs(steps) / rate
-                     + SEEK_SLACK}
-        self.seek_samples = []
-        self.seek_sgthrs = sgthrs
-        self.seek_result = None
-        self.bridge.message = 'Stall seek running'
-        return True, 'OK'
-
-    def _poll_seek(self):
-        try:
-            lines = self.bridge.link.read_lines()
-        except LinkError as e:
-            self.log(f'Link failed: {e}')
-            self.seek = None
-            self.bridge.disconnect()
-            return
-        for line in lines:
-            sample = stall.parse_sample(line)
-            if sample:
-                self.seek_samples.append(sample)
-                continue
-            try:
-                message = p.parse_line(line)
-            except p.ProtocolError:
-                self.log(line)
-                continue
-            if isinstance(message, p.Reply) and message.seq == self.seek['seq']:
-                self._finish_seek(message)
-                return
-        if time.monotonic() > self.seek['deadline']:
-            self.log('Stall seek: no answer from the board in time; sending STOP')
-            self.seek = None
-            self._disable_pending = True
-            self.bridge.stop()
-
-    def _finish_seek(self, reply):
-        seek, self.seek = self.seek, None
-        self.bridge.poll()   # position and state again
-        if not reply.ok:
-            hint = ''
-            if reply.code == p.BAD_CMD:
-                hint = (' (no STALLSEEK: flash the bench build, BENCH_TESTS 1 in '
-                        'arm_firmware.ino)')
-            self.log(f'Stall seek refused: {reply.code} {reply.message}{hint}')
-            self.bridge.message = 'Stall seek refused'
-            return
-        v = reply.values
-        joint = self.arm_config.joints[seek['joint']]
-        steps = int(v.get('steps', 0))
-        row = dict(seek['record'])
-        row.update(time=time.strftime('%Y-%m-%d %H:%M:%S'), result=v.get('result', '?'),
-                   steps=steps, sg_min=v.get('sg_min', ''), t_ms=v.get('t_ms', ''),
-                   steps_per_unit=f'{joint.steps_per_unit:g}')
-        if row['result'] == stall.STALL_RESULT:
-            # From zero (the stop it started from, by hand) to where it stalled.
-            span = abs(seek['start'] + steps)
-            c = stall.compare(joint, span)
-            row.update(span_steps=span, predicted_steps=c['predicted_steps'],
-                       error_pct=f'{c["error_pct"]:+.2f}',
-                       implied_steps_per_unit=f'{c["implied_steps_per_unit"]:.2f}',
-                       implied_lens_teeth=f'{c["implied_lens_teeth"]:.1f}')
-        self.seek_result = row
-        self.bridge.message = f'Stall seek: {row["result"]}'
-        if row['result'] == stall.ABORTED_RESULT:
-            self.log(f'Stall seek aborted after {steps} steps (not saved)')
-        else:
-            stall.append(self.stall_path, row)
-            self.log(f'Stall seek: {row["result"]} after {steps} steps')
-
     # ----- Homing tab: HOME TRACE, SGSCAN, Auto sgt (homing_tune.py) ---------
 
     def homing_joints(self):
-        """Indices of the joints with a `homing:` block that the board can home."""
+        """Indices of the joints with a stall `homing:` block that the board can home (the
+        Homing tab tunes StallGuard; gate joints, D-40, are homed from the Home & offset tab)."""
         return [i for i, j in enumerate(self.config.joints)
-                if j.homing and j.name in self.bridge.homeable]
+                if j.homing and j.homing.method == 'stall' and j.name in self.bridge.homeable]
 
     def tuned_joint(self, joint_index, overrides=None):
         """The joint with its homing values replaced by `overrides` (arm.yaml names). Raises
@@ -596,8 +461,7 @@ class Bench:
         return None
 
     def _send_homing(self, tuned):
-        for command, args in (('HOMECFG', tuned.homecfg_args()),
-                              ('HOMESG', tuned.homesg_args())):
+        for command, args in tuned.homing_requests():
             self.log(f'> {command} {" ".join(str(a) for a in args)}')
             reply = self._request(command, *args)
             if reply is None or not reply.ok:

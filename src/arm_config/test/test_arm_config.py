@@ -70,10 +70,16 @@ def test_driver_table_order():
     assert out[1] == '- DRIVER Z1 Z 6 5160 0 2000 16'
     assert out[7] == '- COMMIT 7'
     assert out[13] == '- LIMITS FOCUS 0 4800 3126'
-    assert out[14:] == ['- HOMECFG Z 1 3200 8000 40000 64000 36000 400 0 1600',
-                        '- HOMESG Z 0 1600 40 3 2 16 3 40',
+    assert out[14:] == ['- HOMECFG THETA -1 458 2292 9167 30253 0 92 1375 229',
+                        '- HOMEGATE THETA 1 3 14',
+                        '- HOMECFG Z 1 3200 4800 24000 64000 36000 400 0 1600',
+                        '- HOMESG Z 0 2000 40 3 2 16 3 40',
                         '- HOMECFG R -1 3200 8000 40000 36000 0 400 2400 1600',
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
+                        '- HOMECFG YAW -1 705 3527 28215 46555 0 141 2116 353',
+                        '- HOMEGATE YAW 1 3 21',
+                        '- HOMECFG PITCH -1 382 1910 15279 13370 0 76 1146 191',
+                        '- HOMEGATE PITCH 1 3 11',
                         '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
                         '- HOMESG FOCUS 30 180 40 2 2 8 3 28']
 
@@ -175,10 +181,9 @@ def test_old_jog_velocity_is_refused(raw):
 def test_homing_blocks_turn_into_homecfg_and_homesg_steps():
     cfg = load(CONFIG)
     z, r, focus = cfg.joint('Z'), cfg.joint('R'), cfg.joint('FOCUS')
-    assert cfg.joint('THETA').homing is None and cfg.joint('THETA').homecfg_args() is None
-    assert cfg.joint('THETA').homesg_args() is None
-    # 80000 steps/m: 0.04 m/s = 3200 steps/s, 0.1 m/s = 8000, 0.5 m/s^2 = 40000, 5 mm = 400.
-    assert z.homecfg_args() == ('Z', 1, 3200, 8000, 40000, 64000, z.to_steps(z.homing.stop_at),
+    assert z.homegate_args() is None                    # stall, not a gate
+    # 80000 steps/m: 0.04 m/s = 3200 steps/s, 0.06 m/s = 4800, 0.3 m/s^2 = 24000, 5 mm = 400.
+    assert z.homecfg_args() == ('Z', 1, 3200, 4800, 24000, 64000, z.to_steps(z.homing.stop_at),
                                 400, 0, 1600)
     # drop 0.4 = 40 %, max_spread 0.5 mm = 40 steps.
     assert z.homesg_args() == ('Z', z.homing.sgt, z.homing.current_ma, 40, 3, 2, 16, 3, 40)
@@ -186,7 +191,7 @@ def test_homing_blocks_turn_into_homecfg_and_homesg_steps():
     assert r.homecfg_args()[6] == 0 and r.homecfg_args()[8] == 2400   # stop at step 0
     assert focus.homing.sgt == 30 and focus.homesg_args()[1] == 30    # a TMC2209's SGTHRS
     text = '\n'.join(lines(cfg))
-    assert '- HOMECFG Z 1 3200 8000 40000' in text and '- HOMESG FOCUS 30 180' in text
+    assert '- HOMECFG Z 1 3200 4800 24000' in text and '- HOMESG FOCUS 30 180' in text
 
 
 def test_blind_distance_grows_with_speed():
@@ -241,3 +246,66 @@ def test_stall_homing_needs_tmc5160s_or_one_tmc2209(raw):
     raw['joints']['Z']['homing']['current_ma'] = 1000
     with pytest.raises(ConfigError, match='needs TMC5160 drivers or a single TMC2209'):
         _parse(raw)
+
+
+# ----- gate homing (D-40) ------------------------------------------------------------------
+
+def test_gate_homing_turns_into_homecfg_and_homegate_steps():
+    cfg = load(CONFIG)
+    theta, yaw, pitch = cfg.joint('THETA'), cfg.joint('YAW'), cfg.joint('PITCH')
+    for j in (theta, yaw, pitch):
+        h = j.homing
+        assert h.method == 'gate' and h.direction == -1      # clockwise / camera down
+        assert h.blocked_reads == 1 and j.homesg_args() is None
+        assert [c for c, _ in j.homing_requests()] == ['HOMECFG', 'HOMEGATE']
+    # Yaw: 7053.7 steps/rad. gate_at -> stop_pos, flag_width -> clearance.
+    assert yaw.homecfg_args() == ('YAW', -1, 705, 3527, 28215, 46555, 0, 141, 2116, 353)
+    assert yaw.homegate_args() == ('YAW', 1, 3, 21)
+    assert yaw.homing.gate_at == 0.0 and yaw.homing.end == pytest.approx(0.02)
+    text = '\n'.join(lines(cfg))
+    assert '- HOMEGATE THETA 1 3 14' in text and '- HOMESG Z 0 2000' in text
+
+
+def test_gate_blocked_reads_is_one_global_setting(raw):
+    raw['gate_blocked_reads'] = 0
+    cfg = _parse(raw)
+    assert {cfg.joint(n).homegate_args()[1] for n in ('THETA', 'YAW', 'PITCH')} == {0}
+    del raw['gate_blocked_reads']
+    assert _parse(raw).joint('YAW').homing.blocked_reads == 1   # the default
+    for bad in (2, 'high', True):
+        raw['gate_blocked_reads'] = bad
+        with pytest.raises(ConfigError, match='gate_blocked_reads must be 1 or 0'):
+            _parse(raw)
+
+
+@pytest.mark.parametrize('change, message', [
+    ({'direction': 0}, 'direction must be'),
+    ({'flag_width': 0}, 'flag_width must be above 0'),
+    ({'search': 0}, 'above 0'),
+    ({'touches': 6}, 'touches must be'),
+    ({'retouch': 0}, 'touches need a retouch'),
+    ({'backoff': -0.1}, "can't be negative"),
+    ({'gate_at': 1.6}, 'outside the limits'),
+    ({'sgt': 30}, r'unknown sgt \(sgt: stall homing only\)'),
+    ({'stop_at': 0.0}, 'stall homing only'),
+    ({'method': 'switch'}, "method 'switch' is not one of"),
+])
+def test_bad_gate_homing_is_refused(raw, change, message):
+    raw['joints']['PITCH']['homing'].update(change)
+    with pytest.raises(ConfigError, match=message):
+        _parse(raw)
+
+
+def test_gate_homing_is_missing_a_key(raw):
+    del raw['joints']['YAW']['homing']['gate_at']
+    with pytest.raises(ConfigError, match='YAW: homing: missing gate_at'):
+        _parse(raw)
+
+
+def test_gate_homing_has_no_stall_checks(raw):
+    # A gate may sit inside the range (no "limit past the stop"), on any driver, with a short
+    # retouch (no blind distance).
+    h = raw['joints']['THETA']['homing']
+    h.update(gate_at=-1.0, retouch=0.0005)
+    raw['joints']['THETA']['continuous'] = False
+    assert _parse(raw).joint('THETA').homing.gate_at == -1.0

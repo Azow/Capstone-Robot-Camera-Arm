@@ -3,8 +3,10 @@
 Driving the arm live from an Xbox controller.
 Related decisions are in `control_system_decisions.md` (D-05 buffering, D-06 units on the PC,
 D-09 path streaming, D-32 stop layers). Status: **Built in simulation** (2026-11-22): build
-steps 3–7 and the keyboard pad. Not yet tried with the real controller (step 1) or on the
-real board (step 8). See "As built" at the end.
+steps 3–7 and the keyboard pad. Camera-frame limits added 2026-12-02. The real Xbox
+controller works through Windows XInput (`arm_teleop`'s `xinput_pad`, 2026-12-03), checked
+against the simulated arm. Not yet tried on the real board (step 8). See "As built" at the
+end. How to run it today: `src/arm_teleop/README.md`.
 
 ## 1. Goals
 
@@ -162,7 +164,8 @@ all feed the same queue.
 - **Joint limits, speeds, accelerations:** one source of truth, being set up separately (see
   that document). The jog reads from it. Nothing here keeps its own copy. Right now position
   limits are in both the URDF (used by the IK) and `arm_bridge/config/arm.yaml` (used by the
-  bridge and board). That gets resolved there.
+  bridge and board). That gets resolved there. (Resolved 2026-11-22: both now come from
+  `src/arm_config/config/arm.yaml`, D-39.)
 - **Theta range for now: unlimited while jogging** (continuous, like the URDF currently marks
   it), until the real cable range is known. Then it comes from the source of truth. Because
   atan2 jumps at ±π, the bridge unwraps Theta: each tick it picks the angle nearest the previous
@@ -287,7 +290,9 @@ What exists, and where it differs from the plan above:
   W/S/A/D left stick, R/F triggers (Z up/down), arrows right stick, Q/E LB/RB, Space = B,
   Shift = half deflection.
 - **Launch:** `ros2 launch camera_path_ik preview.launch.py arm:=fake jog:=keyboard`
-  (or `jog:=joy` for the controller through `joy_node`).
+  (or `jog:=joy` for the controller through `joy_node`). Replaced 2026-12-03
+  (`docs/ui_tidy_plan.md`): there is no `jog:` argument now; the input is chosen in the
+  editor's Controller tab.
 - **At home** (R = 0) the wrist is on the inner edge of the reach ring, on Theta = 0's side
   (base −x). Pushing straight at the Theta axis (+x from home) does nothing; move outward
   or sideways first.

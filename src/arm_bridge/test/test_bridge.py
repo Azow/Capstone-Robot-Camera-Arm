@@ -76,7 +76,8 @@ def test_not_configured_until_commit():
     assert hello.values['joints'] == ','.join(p.JOINTS)
     for line in ['ENABLE', 'LIMITS Z 0 10 100', 'SETPOS 0 0 0 0 0 0', 'GO', 'HOME Z',
                  'HOMECFG Z 1 3200 8000 40000 36000 36000 400 0 1600',
-                 'HOMESG Z 0 1600 40 3 2 16 3 40', 'SGSCAN R 100 3200 40000 1100 0 1',
+                 'HOMESG Z 0 1600 40 3 2 16 3 40', 'HOMEGATE YAW 1 3 20',
+                 'SGSCAN R 100 3200 40000 1100 0 1',
                  'STALLSEEK FOCUS 100 1000 30 200']:
         assert 'NOT_CONFIGURED' in sim.handle(line, 0)[0], line
     for line in ['STATUS', 'PING', 'STOP', 'CLEAR', 'DISABLE']:
@@ -135,14 +136,6 @@ def test_commit_checks_the_table(change, message):
 def test_driver_checks_each_row(line, message):
     reply = BoardSim().handle(line, 0)[0]
     assert 'BAD_ARGS' in reply and message in reply
-
-
-def test_v2_board_needs_no_table():
-    sim = BoardSim(proto=2)
-    hello = p.parse_line(sim.handle('HELLO', 0)[0])
-    assert hello.values['proto'] == '2' and 'configured' not in hello.values
-    assert 'BAD_CMD' in sim.handle('COMMIT 0', 0)[0]
-    assert ' OK ' in sim.handle('LIMITS Z 0 10 100', 0)[0]
 
 
 def test_segment_checks():
@@ -284,8 +277,11 @@ def test_bridge_homes_and_runs_a_path(config, board):
     ok, message = bridge.start_run([0.0], [[0.0] * 6])
     assert not ok and 'Enable' in message
     assert bridge.enable(True)[0]
-    assert bridge.homeable == ['Z', 'R', 'FOCUS']
-    assert not bridge.home('Theta')[0]             # no homing: block
+    assert bridge.homeable == ['THETA', 'Z', 'R', 'YAW', 'PITCH', 'FOCUS']
+    assert bridge.home('Theta')[0]                 # to its optical gate (D-40)
+    _poll_until(bridge, lambda: bridge.message.startswith('Theta homed: found its gate'))
+    assert '3 touches within' in bridge.message and 'StallGuard' not in bridge.message
+    assert bridge.positions[0] == pytest.approx(config.joint('THETA').homing.end, abs=2e-4)
     assert bridge.home('Z')[0]
     _poll_until(bridge, lambda: bridge.message.startswith('Z homed'))
     assert 'Set home here' in bridge.message        # the others aren't known yet
@@ -297,12 +293,12 @@ def test_bridge_homes_and_runs_a_path(config, board):
     _poll_until(bridge, lambda: bridge.message.startswith('Focus homed'))
     assert any(e.name == p.SG for e in bridge.sg_events)
     bridge.sg_events = None
-    assert bridge.board['found'] == '0,1,1,0,0,1' and bridge.board['homed'] == '0'
+    assert bridge.board['found'] == '1,1,1,0,0,1' and bridge.board['homed'] == '0'
     assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end)
     assert bridge.positions[2] == pytest.approx(config.joint('R').homing.end)
-    assert bridge.assume_homed()[0] and 'kept Z, R, Focus' in bridge.message
+    assert bridge.assume_homed()[0] and 'kept Theta, Z, R, Focus' in bridge.message
     _poll_until(bridge, lambda: bridge.board.get('homed') == '1')
-    assert bridge.board['found'] == '0,1,1,0,0,1'   # Z and R stayed where homing put them
+    assert bridge.board['found'] == '1,1,1,0,0,1'   # they stayed where homing put them
     assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end)
 
     # A slow sweep of Theta and Pitch, sampled every 20 ms like camera_path_ik.
@@ -412,14 +408,29 @@ def test_bridge_sends_the_driver_table_and_reconnects(config, tmp_path):
     assert not bridge.connected and 'reset the board' in bridge.message
 
 
-def test_bridge_talks_to_a_v2_board(config, tmp_path):
-    sim = BoardSim(proto=2)
-    logs = []
-    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=logs.append)
-    _poll_until(bridge, lambda: bridge.connected and bridge.board)
-    assert bridge.proto == 2 and bridge.caps['max_spin_rate'] == 20000
-    assert any('protocol v2 firmware' in m for m in logs)
-    assert bridge.board['limits'] == '1'
+class _HelloSim(BoardSim):
+    """A board whose HELLO reply is changed by `edit` (a function of the values dict)."""
+
+    def __init__(self, edit):
+        super().__init__()
+        self._edit = edit
+
+    def _cmd_hello(self, args, now, out):
+        values = super()._cmd_hello(args, now, out)
+        self._edit(values)
+        return values
+
+
+@pytest.mark.parametrize('edit, message', [
+    (lambda v: v.update(proto=2), 'board speaks protocol 2'),   # the removed v2 sketch
+    (lambda v: v.pop('min_stall_ma'), 'missing min_stall_ma'),
+])
+def test_bridge_refuses_a_board_it_cannot_talk_to(config, tmp_path, edit, message):
+    sim = _HelloSim(edit)
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=lambda m: None)
+    bridge.poll()
+    assert not bridge.connected and message in bridge.message
+    assert sim.drivers is None   # nothing was sent after HELLO
 
 
 def _serve_sim(sim, tmp_path):
@@ -679,3 +690,126 @@ def test_sgscan_streams_readings_and_stops_at_the_stop():
     sim.handle('SGSCAN R -6400 3200 40000 1100 0 1', 1.5)                 # back into it
     scanned = _events(_run_sim(sim, 1.5, 4.0), p.SCANNED)[-1].values
     assert scanned['hard'] == '1' and 3100 < int(scanned['moved']) < 3600
+
+
+# ----- gate homing (D-40) ------------------------------------------------------------------
+
+# Yaw's arm.yaml homing in steps: clockwise (-1) to the gate at step 0, flag_width 2116.
+YAW_CFG = 'HOMECFG YAW -1 705 3527 28215 46555 0 141 2116 353'
+YAW_GATE = 'HOMEGATE YAW 1 3 21'
+YAW = p.JOINTS.index('YAW')
+
+
+def _gate_sim(start, **kw):
+    """A configured fake board with Yaw `start` steps from its gate (true = counted)."""
+    sim = _configured(_homing_sim(**{'home_speedup': 20, **kw}), YAW_CFG, YAW_GATE)
+    sim.pos[YAW] = float(start)
+    return sim
+
+
+def _home_yaw(sim, trace=False):
+    assert ' OK ' in sim.handle('HOME YAW' + (' TRACE' if trace else ''), 0)[0]
+    out = _run_sim(sim, 0, 10.0)
+    assert sim.state != p.HOMING
+    return out
+
+
+def test_homegate_is_checked_and_switches_the_method():
+    sim = _homing_sim(home_speedup=1)
+    assert 'BAD_ARGS' in sim.handle('HOMEGATE YAW 2 3 21', 0)[0]     # blocked 0 or 1
+    assert 'BAD_ARGS' in sim.handle('HOMEGATE YAW 1 6 21', 0)[0]     # touches 0..5
+    assert 'BAD_ARGS' in sim.handle('HOMEGATE YAW 1 3', 0)[0]
+    _configured(sim, YAW_CFG)
+    assert 'HOMESG or HOMEGATE' in sim.handle('HOME YAW', 0)[0]
+    _configured(sim, YAW_GATE)
+    assert sim.home_gate and not sim.home_sg
+    _configured(sim, 'HOMESG YAW 30 180 40 2 2 8 3 28')            # back to stall
+    assert sim.home_sg and not sim.home_gate
+    hello = p.parse_line(sim.handle('HELLO', 0)[0])
+    assert hello.values['homing'] == 'stall,gate' and hello.values['fw'] == 'fake-0.9'
+    assert not sim.home_gate and not sim.home_sg                    # forgotten at HELLO
+
+
+@pytest.mark.parametrize('start', [3000, 0, -500])   # before the gate, at it, on the tab
+def test_gate_homing_touches_three_times_and_ends_clear_of_the_gate(start):
+    sim = _gate_sim(start)
+    out = _home_yaw(sim, trace=True)
+    homed = _events(out, p.HOMED)[-1].values
+    assert homed['joint'] == 'YAW' and homed['pos'] == '141'          # gate_at + backoff
+    assert homed['touches'] == '0,0,0' and homed['spread'] == '0'
+    touches = _events(out, p.TOUCH)
+    assert [t.values['pass'] for t in touches] == ['0', '1', '2', '3']
+    assert {t.values['how'] for t in touches} == {'gate'} and not _events(out, p.SG)
+    assert sim.true_off[YAW] == 0                                     # the count is the truth
+    status = p.parse_line(sim.handle('STATUS', 10.0)[0]).values
+    assert status['state'] == p.IDLE and status['found'] == '0,0,0,1,0,0'
+
+
+def test_wrong_gate_polarity_fails_as_gate_never_cleared():
+    sim = _gate_sim(3000, gate_level=0)      # the gate reads 0 blocked; HOMEGATE says 1
+    event = _events(_home_yaw(sim), p.EVENT_FAULT)[-1].values
+    assert (event['code'], event['reason']) == (p.HOME_FAILED, 'gate_stuck')
+    status = p.parse_line(sim.handle('STATUS', 10.0)[0]).values
+    assert status['state'] == p.FAULT and status['found'] == '0,0,0,0,0,0'
+
+
+@pytest.mark.parametrize('start', [0, -500])   # at the gate, on the tab
+def test_wrong_gate_polarity_on_the_tab_fails_as_gate_wide(start):
+    # Wrong polarity with the tab in the gate reads "clear", so the search trips where the
+    # tab leaves it (its far edge). The check behind it then finds "blocked" within a tab's
+    # width: far narrower than a real clear stretch.
+    sim = _gate_sim(start, gate_level=0)
+    event = _events(_home_yaw(sim), p.EVENT_FAULT)[-1].values
+    assert (event['code'], event['reason']) == (p.HOME_FAILED, 'gate_wide')
+    status = p.parse_line(sim.handle('STATUS', 10.0)[0]).values
+    assert status['state'] == p.FAULT and status['found'] == '0,0,0,0,0,0'
+
+
+def test_bridge_explains_a_gate_read_blocked_too_wide(config, tmp_path):
+    sim = BoardSim(home_speedup=20, gate_level=0)
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=lambda m: None)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.enable(True)[0]
+    sim.pos[YAW] = -500.0                    # on the tab
+    assert bridge.home('Yaw')[0]
+    _poll_until(bridge, lambda: bridge.message.startswith('Homing Yaw failed'))
+    assert 'blocked far wider than its tab: check gate_blocked_reads' in bridge.message
+
+
+def test_gate_that_never_trips_faults():
+    sim = _gate_sim(-3000)                   # past the gate: one tab, so never reached
+    event = _events(_home_yaw(sim), p.EVENT_FAULT)[-1].values
+    assert event['reason'] == 'no_gate' and event['searched'] == '46555'
+
+
+def test_stop_while_gate_homing():
+    sim = _gate_sim(40000, home_speedup=1)
+    sim.handle('HOME YAW', 0)
+    _run_sim(sim, 0, 0.5)
+    assert p.parse_line(sim.handle('STOP', 0.5)[-1]).name == p.STOPPED
+    status = p.parse_line(sim.handle('STATUS', 0.5)[0]).values
+    assert status['state'] == p.IDLE and status['found'] == '0,0,0,0,0,0'
+
+
+def test_bridge_explains_a_wrong_gate_polarity(config, tmp_path):
+    sim = BoardSim(home_speedup=20, gate_level=0)
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=lambda m: None)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.enable(True)[0]
+    sim.pos[YAW] = 3000.0                    # off the tab
+    assert bridge.home('Yaw')[0]
+    _poll_until(bridge, lambda: bridge.message.startswith('Homing Yaw failed'))
+    assert 'gate never cleared: check gate_blocked_reads' in bridge.message
+
+
+def test_old_firmware_cannot_home_to_gates(config, tmp_path):
+    logs = []
+    sim = _HelloSim(lambda v: v.update(homing='stall'))
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=logs.append)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.homeable == ['Z', 'R', 'FOCUS']
+    assert not sim.home_gate
+    assert any('cannot home Yaw (gate homing' in m for m in logs)
+    assert bridge.enable(True)[0]
+    ok, message = bridge.home('Yaw')
+    assert not ok and 'flash the current firmware' in message

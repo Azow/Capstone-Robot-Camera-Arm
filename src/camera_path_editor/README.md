@@ -21,8 +21,8 @@ x forward, y left, z up.
 
 | Package | What it is |
 |---|---|
-| `camera_path_interfaces` | Message definitions only (`PathRow`, `PathTable`, `PathIkStatus` for the IK column, and `PlaybackState` for the play controls). No code. |
-| `camera_path_editor` | The panel, the path node, the launch file, and the RViz config. |
+| `camera_path_interfaces` | Message and service definitions (`PathRow`, `PathTable`, `PathIkStatus` for the IK column, `PlaybackState` for the play controls, `ArmStatus`, `JogCommand`, `HomeJoint`, `MoveJoint`), and the `camera_path_topics` Python module, which defines every topic and service name. |
+| `camera_path_editor` | The panel (Arm bar, Planner and Controller tabs, start-up window), the path node, the launch files, and the RViz config. |
 
 ```
  path_panel  --PathTable on /camera_path/table-->  path_node  --MarkerArray on /camera_path/markers-->  RViz
@@ -48,6 +48,10 @@ This opens two windows: the **Camera Path Editor** table and **RViz**. It does
 not load the arm model. The arm (`arm_description_v2`) and its launch files are
 separate and unchanged.
 
+For the whole system, use `camera_path_ik`'s `preview.launch.py` (see its
+README). It starts this editor with the start-up window, and adds the IK and,
+optionally, the arm.
+
 Optional: change the time between dense points (default 0.02 s, 50 per
 second), and how often an aim arrow is drawn along them (default every 5th
 point, so 10 arrows per second of motion):
@@ -55,6 +59,32 @@ point, so 10 arrows per second of motion):
 ```bash
 ros2 launch camera_path_editor editor.launch.py sample_period:=0.1 arrow_every:=1
 ```
+
+## Arm bar and tabs
+
+The window has an Arm bar on top, then two tabs.
+
+- **Arm bar**: shown when the start-up window chose an arm, or once `arm_bridge`
+  is heard from. It has the board's status, **Motors on/off**, **Home ▾** (one
+  joint at a time, for the joints with a `homing:` block in `arm.yaml`),
+  **STOP** (also Esc), **Clear fault** when the board reports a fault, and an
+  **Arm ▾** menu with **Set home here** (for joints with no homing), **Clear
+  fault**, and **Joint jogging…** (a window that moves one joint at a time, for
+  testing).
+- **Planner** tab: the path toolbar, the table, and the playback bar. Play and
+  the slider only preview the path in RViz. **Run on arm** starts the path on
+  the arm, at the speed chosen in the dropdown. It needs Motors on and Home first.
+- **Controller** tab: live jogging. Jogging is on while this tab is open and off
+  when you leave it. The **Input** box picks the Xbox controller or the
+  **Simulated (keyboard)** pad, which is drawn in the tab. The choice is
+  remembered. A readiness checklist lists what is still missing (board
+  connected, motors on, homed, jog on, input connected, unlocked), with the next
+  step in bold. Press B (Space on the keyboard pad) to unlock. A readout shows
+  the jog command that `arm_teleop` sends. For the controller mapping, see
+  `src/arm_teleop`.
+
+With **Simulator only**, the Arm bar stays hidden and the Controller tab says
+that no arm is connected.
 
 ## Using the panel
 
@@ -84,16 +114,18 @@ drawing: camera columns blue, focus columns red.
   between two rows if the point is partway along. Hover for the full text.
   It also shows speed problems and arc notes on segment lines. The status
   bar's right end says which path point is unreachable, or that all are.
-- **Show: Aim arrows** turns the green arrows on and off. It is a display
+- **Show → Aim arrows** (the Show menu) turns the green arrows on and off. It is a display
   setting only: it is not saved in the file. It sets path_node's
   `show_aim_arrows` parameter, so path_node must be running.
-- **Show: Keyframes** does the same for the waypoint spheres and their row
+- **Show → Keyframes** does the same for the waypoint spheres and their row
   numbers and the path lines between them (path_node's `show_keyframes`).
 - The bar under the table holds the play controls. They are greyed out unless
   `camera_path_ik` is running (`preview.launch.py`): **Play/Pause**, a
   **Speed** dropdown (0.25x to 4x of the path's own timing), and a slider to
   scrub along the path, with the time into the path next to it.
   Dragging the slider pauses playback. See `camera_path_ik`'s README.
+  **Run on arm** (at the end of this bar) appears when an arm is chosen; see
+  [Arm bar and tabs](#arm-bar-and-tabs).
 - **Save** (Ctrl+S) writes the table (rows, speeds and segment types) to a `.json` file.
   **Load** (Ctrl+O) replaces the current table with one from a file and redraws.
   The window title shows the file last saved or loaded. Loading does not ask
