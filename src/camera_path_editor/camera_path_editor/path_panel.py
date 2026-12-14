@@ -14,8 +14,9 @@ Layout (docs/ui_tidy_plan.md): an Arm bar on top, then two tabs.
   one, and an Arm menu with Set home here (for the joints with no homing) and Joint
   jogging (jog_panel.py: one joint at a time, for testing and planning).
 - Planner tab: the path toolbar, the table, and the playback bar. Play and the
-  slider are preview-only; Run on arm (at the playback bar's end) moves the arm,
-  at the speed chosen in the dropdown when it is pressed.
+  slider are preview-only; Go to start (at the playback bar's end) moves the arm to
+  the path's first point and stops there; Run on arm moves it to the start too, then
+  runs the path at the speed chosen in the dropdown when it is pressed.
 - Controller tab (controller_tab.py): live jogging with the Xbox controller or
   the keyboard pad. Jogging follows the tab: the panel switches it on while the
   Controller tab is open and off when you leave it.
@@ -71,6 +72,8 @@ IK_NODE_PARAMS = topics.IK_NODE_PARAMS
 # Speed dropdown: label and camera_path_ik's `speed` multiplier.
 SPEEDS = (('0.25x', 0.25), ('0.5x', 0.5), ('1x', 1.0), ('2x', 2.0), ('4x', 4.0))
 DEFAULT_PLAYBACK_SPEED = '1x'
+GO_TO_START_TIP = ("Move the arm to the path's first point and stop there\n"
+                   '(the same move Run on arm makes before the path).')
 # arm_bridge: the real arm (or the fake board).
 ARM_STATUS_TOPIC = topics.ARM_STATUS
 ARM_SERVICES = topics.ARM_TRIGGERS   # all Trigger
@@ -274,6 +277,7 @@ class PathPanel(QMainWindow):
         playback_row.addWidget(self._position)
         arm_bar = self._build_arm_bar()     # also makes the Run on arm button
         playback_row.addSpacing(8)
+        playback_row.addWidget(self._start_button)
         playback_row.addWidget(self._run_button)
 
         planner = QWidget()
@@ -866,9 +870,14 @@ class PathPanel(QMainWindow):
                                     'at the playback speed chosen here.')
         self._run_button.clicked.connect(lambda: self._arm_call('run'))
         self._run_button.setVisible(False)
+        self._start_button = QPushButton(style.standardIcon(QStyle.SP_MediaSkipBackward),
+                                         'Go to start')
+        self._start_button.setToolTip(GO_TO_START_TIP)
+        self._start_button.clicked.connect(lambda: self._arm_call('go_to_start'))
+        self._start_button.setVisible(False)
 
         self._arm_buttons = (self._motors_button, self._home_button, self._clear_button,
-                             self._stop_button, self._run_button)
+                             self._stop_button, self._run_button, self._start_button)
         self._arm_bar = QFrame()
         self._arm_bar.setFrameShape(QFrame.StyledPanel)
         row = QHBoxLayout(self._arm_bar)
@@ -896,6 +905,7 @@ class PathPanel(QMainWindow):
         if self._arm_choice != 'none':
             self._arm_bar.setVisible(True)
             self._run_button.setVisible(True)
+            self._start_button.setVisible(True)
         self._show_arm()
 
     def _check_arm_stale(self):
@@ -918,6 +928,7 @@ class PathPanel(QMainWindow):
             self._jog_window.update_status(s)
         if self._arm_choice in ('fake', 'serial'):
             self._run_button.setVisible(True)
+            self._start_button.setVisible(True)
         self._sync_jog()
         if s is None:
             for button in self._arm_buttons:
@@ -935,15 +946,18 @@ class PathPanel(QMainWindow):
         self._fill_home_menu(list(s.homeable))
         self._home_button.setEnabled(idle and s.enabled and bool(s.homeable))
         self._assume_action.setEnabled(idle)
-        self._run_button.setEnabled(idle and s.enabled and s.homed and not s.running
-                                    and not s.jog_enabled)
+        can_move = idle and s.enabled and s.homed and not s.running and not s.jog_enabled
+        self._run_button.setEnabled(can_move)
+        self._start_button.setEnabled(can_move)
         if s.jog_enabled:
-            self._run_button.setToolTip('Not while jogging: Jog is on (the Controller tab).')
+            why = 'Not while jogging: Jog is on (the Controller tab).'
         elif not (s.enabled and s.homed):
-            self._run_button.setToolTip('Needs Motors on and Home first (the Arm bar).')
+            why = 'Needs Motors on and Home first (the Arm bar).'
         else:
-            self._run_button.setToolTip('Move the arm to the path\'s start, then run the path\n'
-                                        'at the playback speed chosen here.')
+            why = None
+        self._run_button.setToolTip(why or 'Move the arm to the path\'s start, then run the '
+                                    'path\nat the playback speed chosen here.')
+        self._start_button.setToolTip(why or GO_TO_START_TIP)
         self._stop_button.setEnabled(s.connected)
         self._clear_button.setVisible(fault)
         self._clear_button.setEnabled(fault)

@@ -470,6 +470,24 @@ class ArmBridge:
         self._say(f'Running: {move:.1f} s to the start, then {path:.1f} s of path')
         return True, 'OK'
 
+    def go_to_start(self, times, positions):
+        """Move to a path's first point (board order, joint units) and stop there: the same
+        move Run does before the path. Only the first point is checked (a path too fast at
+        this playback speed can still be gone to, then run slower)."""
+        ok, message = self._check_can_move()
+        if not ok:
+            return ok, message
+        start = p.parse_positions(self.board['pos'])
+        try:
+            segments, move, _ = plan_run(self.config, start, times[:1], positions[:1])
+        except PlanError as e:
+            self._say(f'Cannot go to the start: {e}')
+            return False, str(e)
+        self.run = Run(segments, move, done_message="At the path's start")
+        self.progress = 0.0
+        self._say(f"Moving to the path's start ({move:.1f} s)")
+        return True, 'OK'
+
     def move_joint(self, joint, value, relative=False, speed_scale=0.25):
         """Manual jogging: move one joint (board index) to `value`, or by `value` if
         relative, in joint units, at speed_scale of its speed and acceleration limits."""

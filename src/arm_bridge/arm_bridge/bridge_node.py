@@ -5,7 +5,8 @@ on /arm/run, streams it to the board (D-09). Publishes the board's position on
 /joint_states (so RViz shows the real arm) and an ArmStatus on /arm/status for
 the editor panel.
 
-Services (std_srvs): /arm/run, /arm/stop, /arm/clear (Trigger), /arm/enable
+Services (std_srvs): /arm/run, /arm/go_to_start (move to the path's first point and stop),
+/arm/stop, /arm/clear (Trigger), /arm/enable
 (SetBool), and /arm/assume_homed (Trigger: tells the board the joints that have no homing
 are sitting at the home position). /arm/home_joint (HomeJoint) homes one joint by its
 arm.yaml homing (D-38). /arm/move_joint (MoveJoint) moves one joint, for the manual
@@ -81,7 +82,8 @@ class BridgeNode(Node):
         self.create_subscription(JointTrajectory, TRAJECTORY_TOPIC, self._on_trajectory,
                                  LATCHED_QOS)
         b = self._bridge
-        for name, function in (('run', self._run), ('stop', b.stop), ('clear', b.clear),
+        for name, function in (('run', self._run), ('go_to_start', self._go_to_start),
+                               ('stop', b.stop), ('clear', b.clear),
                                ('assume_homed', b.assume_homed)):
             self.create_service(Trigger, topics.arm_trigger(name),
                                 self._trigger_handler(function))
@@ -170,17 +172,27 @@ class BridgeNode(Node):
         response.success, response.message = self._call(self._bridge.home, request.joint)
         return response
 
-    def _run(self):
+    def _path(self):
+        """The latest trajectory as (times, positions in board order), or raise PlanError."""
         msg = self._trajectory
         if msg is None or not msg.points:
-            return False, 'No path from camera_path_ik yet'
+            raise PlanError('No path from camera_path_ik yet')
+        positions = [reorder(self._config, msg.joint_names, list(pt.positions))
+                     for pt in msg.points]
+        times = [pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9 for pt in msg.points]
+        return times, positions
+
+    def _run(self):
         try:
-            positions = [reorder(self._config, msg.joint_names, list(pt.positions))
-                         for pt in msg.points]
+            return self._bridge.start_run(*self._path())
         except PlanError as e:
             return False, str(e)
-        times = [pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9 for pt in msg.points]
-        return self._bridge.start_run(times, positions)
+
+    def _go_to_start(self):
+        try:
+            return self._bridge.go_to_start(*self._path())
+        except PlanError as e:
+            return False, str(e)
 
     # ----- serial thread -----------------------------------------------------
 

@@ -29,7 +29,7 @@ ARM_ENABLE = '/arm/enable'                    # SetBool service: motors on/off
 ARM_JOG_ENABLE = '/arm/jog_enable'            # SetBool service: live jogging on/off
 ARM_MOVE_JOINT = '/arm/move_joint'            # MoveJoint service
 ARM_HOME_JOINT = '/arm/home_joint'            # HomeJoint service: home one joint (D-38)
-ARM_TRIGGERS = ('run', 'stop', 'clear', 'assume_homed')   # Trigger services
+ARM_TRIGGERS = ('run', 'go_to_start', 'stop', 'clear', 'assume_homed')   # Trigger services
 
 
 def arm_trigger(name):

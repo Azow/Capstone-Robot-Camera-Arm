@@ -340,6 +340,30 @@ def test_bridge_stop_mid_run(config, board):
     assert bridge.message == 'Stopped' and bridge.run is None
 
 
+def test_bridge_goes_to_the_start_and_stops(config, board):
+    bridge = ArmBridge(config, board, log=lambda m: None)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    bridge.enable(True)
+    bridge.assume_homed()
+    _poll_until(bridge, lambda: bridge.board.get('homed') == '1')
+    _r_where_homing_leaves_it(bridge, config)
+    r = config.joint('R').homing.end
+    times = [i * 0.02 for i in range(51)]
+    # Far too fast to run (Theta 50 rad/s), but going to its start is fine.
+    path = [[0.3 + 50 * t, 0.02, r, 0.1, -0.2, 1.0] for t in times]
+    assert not bridge.start_run(times, path)[0]
+    ok, message = bridge.go_to_start(times, path)
+    assert ok, message
+    assert bridge.go_to_start(times, path) == (False, 'Already moving')
+    _poll_until(bridge, lambda: bridge.message == "At the path's start")
+    assert bridge.run is None and bridge.board['state'] == p.IDLE
+    assert bridge.positions == pytest.approx(path[0], abs=2e-3)
+
+    outside = [[0.0, 99.0, r, 0.0, 0.0, 0.0]]   # Z far above its max
+    ok, message = bridge.go_to_start([0.0], outside)
+    assert not ok and 'outside its limits' in message
+
+
 def test_bridge_jogs_one_joint(config, board):
     link = board
     bridge = ArmBridge(config, link, log=lambda m: None)
