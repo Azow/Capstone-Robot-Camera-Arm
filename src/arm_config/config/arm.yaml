@@ -249,6 +249,10 @@ joints:
     max_accel: 4.0
     microsteps: 16
     transmission: {motor_teeth: 20, joint_teeth: 277}
+    # MEASURED 2026-12-14, Home & offset turn scan: 44814 steps clockwise, 44772 and 44779
+    # counterclockwise (spread 42), mean 44788.3 / 2 pi. The 20:277 gearing gives 7053.75,
+    # 1.06% less. gate_at is in rad, so find it again after this change.
+    steps_per_unit: 7128.28
     drivers:
       - {name: YAW, slot: 3, type: TMC2209, run_current_ma: 1100, invert_dir: false}
     # Yaw homes CLOCKWISE seen from the top (direction -1: the URDF axis is +z) to its

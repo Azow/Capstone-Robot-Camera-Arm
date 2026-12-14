@@ -137,11 +137,11 @@ def test_range_test_and_verdict(bench, tmp_path):
     assert bench.jog(yaw, -20.0, 90.0, 360.0)[0]
     _poll_until(bench, lambda: bench.bridge.message == 'Yaw moved')
     upper = bench.steps[yaw]
-    assert upper == round(-20 * 3.14159265 / 180 * 7053.71)
+    assert upper == round(-20 * 3.14159265 / 180 * 7128.28)
     assert bench.set_upper_here(yaw)[0]
     assert results.load_ranges(str(tmp_path / 'ranges.yaml')) == {'YAW': upper}
 
-    # 270 deg/s = 33,000 steps/s: near the board's cap.
+    # 270 deg/s = 33,600 steps/s: near the board's cap.
     assert bench.run_test(yaw, 270.0, 3000.0, 2, 0.05, 90.0, 360.0)[0]
     assert not bench.awaiting_verdict
     _poll_until(bench, lambda: bench.awaiting_verdict)
@@ -150,7 +150,7 @@ def test_range_test_and_verdict(bench, tmp_path):
     row, = results.load_results(str(tmp_path / 'results.csv'))
     assert (row['joint'], row['result'], row['cycles'], row['note']) == ('YAW', 'acceptable',
                                                                          '2', 'quiet')
-    assert int(row['speed_steps_s']) == round(1.5 * 3.14159265 * 7053.71)
+    assert int(row['speed_steps_s']) == round(1.5 * 3.14159265 * 7128.28)
 
 
 def test_set_lower_after_jogging_keeps_upper_in_place(bench):

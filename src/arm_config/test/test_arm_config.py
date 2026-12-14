@@ -25,8 +25,11 @@ def _parse(data, **kw):
     return parse(data, CONFIG_DIR, **kw)
 
 
-def test_computed_steps_per_unit_match_the_old_hand_typed_values():
-    cfg = load(CONFIG, board_joints=BOARD_JOINTS)
+def test_computed_steps_per_unit_match_the_old_hand_typed_values(raw):
+    # Computed from the transmissions: without arm.yaml's measured overrides (YAW).
+    for joint in raw['joints'].values():
+        joint.pop('steps_per_unit', None)
+    cfg = _parse(raw, board_joints=BOARD_JOINTS)
     # The old arm_bridge arm.yaml's values. YAW was typed as 7053.71; the exact value of
     # 200 * 16 * 277/20 / 2 pi is 7053.75.
     want = {'THETA': 4583.66, 'Z': 80000.0, 'R': 80000.0, 'YAW': 7053.75,
@@ -76,7 +79,7 @@ def test_driver_table_order():
                         '- HOMESG Z 0 2000 40 3 2 16 3 40',
                         '- HOMECFG R -1 3200 8000 40000 20800 0 400 2400 1600',
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
-                        '- HOMECFG YAW -1 705 3527 28215 46555 0 141 2116 353',
+                        '- HOMECFG YAW -1 713 3564 28513 47047 0 143 2138 356',
                         '- HOMEGATE YAW 1 3 21',
                         '- HOMECFG PITCH -1 764 1528 15279 15279 -6188 191 573 573',
                         '- HOMESG PITCH 30 1200 40 2 2 8 3 57',
@@ -89,7 +92,7 @@ def test_steps_per_unit_override(raw, monkeypatch):
     monkeypatch.setattr(arm_config.log, 'warning', lambda *a: warnings.append(a[0] % a[1:]))
     raw['joints']['FOCUS']['steps_per_unit'] = 900.0
     assert _parse(raw).joint('FOCUS').steps_per_unit == 900.0
-    assert 'overrides the computed 916.7' in warnings[0]
+    assert any('FOCUS' in w and 'overrides the computed 916.7' in w for w in warnings)
 
 
 def test_order_check(raw):
@@ -258,8 +261,8 @@ def test_gate_homing_turns_into_homecfg_and_homegate_steps():
         assert h.method == 'gate' and h.direction == -1      # clockwise
         assert h.blocked_reads == 1 and j.homesg_args() is None
         assert [c for c, _ in j.homing_requests()] == ['HOMECFG', 'HOMEGATE']
-    # Yaw: 7053.7 steps/rad. gate_at -> stop_pos, flag_width -> clearance.
-    assert yaw.homecfg_args() == ('YAW', -1, 705, 3527, 28215, 46555, 0, 141, 2116, 353)
+    # Yaw: 7128.28 steps/rad (measured). gate_at -> stop_pos, flag_width -> clearance.
+    assert yaw.homecfg_args() == ('YAW', -1, 713, 3564, 28513, 47047, 0, 143, 2138, 356)
     assert yaw.homegate_args() == ('YAW', 1, 3, 21)
     assert yaw.homing.gate_at == 0.0 and yaw.homing.end == pytest.approx(0.02)
     text = '\n'.join(lines(cfg))
