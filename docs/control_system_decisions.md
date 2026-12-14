@@ -375,7 +375,7 @@ there, flash over SWD with "connect under reset" (or use USB DFU).
 | D-36 | Focus homes by stall detection into the lens's infinity stop (exception to D-20) | Built with D-38's sequence (2026-12-08), untested on the lens |
 | D-38 | Z and R home by StallGuard2 into hard stops: Z up to its top stop, R in to fully retracted; one joint at a time, chosen by hand; stall = a drop from the learned free-running reading; fast search then slow touches | Decided (2026-12-08); built, untested on the arm |
 | D-40 | Theta, Yaw and Pitch home to optical gates with small tabs: Theta and Yaw clockwise seen from the top, Pitch camera down; one joint at a time; one polarity setting for every gate | Decided (2026-12-12); built; Yaw's gate works on the arm (2026-12-14) |
-| D-41 | Pitch homes by StallGuard4 into a hard stop instead of its gate (it can't turn all the way round) | Rejected (2026-12-14): StallGuard did not work for Pitch on the arm; it stays on its optical gate (D-40) |
+| D-41 | Pitch homes by StallGuard4 into a hard stop instead of its gate (it can't turn all the way round) | Rejected (2026-12-14): StallGuard did not work for Pitch on the arm. Reopened (2026-12-14): Pitch now tilts camera-BACK (direction +1) into its stop by stall, then 3 touches; DIAG jumper on Driver2, gate unplugged. Untested on the arm; the gate block is kept commented in arm.yaml to switch back |
 
 **D-20: Switches on every axis.**
 *Status (2026-12-12):* Z and R home by stall instead (D-38), Focus too (D-36); Theta, Yaw

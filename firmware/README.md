@@ -82,7 +82,8 @@ Ends with `! HOMED joint=<j> pos=<n> searched=<n> touches=<offsets> spread=<n> h
 `! FAULT code=HOME_FAILED joint=<j> reason=no_stall|spread|low_baseline|no_answer|diag_high ...`.
 `STOP` aborts it. `HOME <joint> TRACE` also streams `! SG` (each reading) and `! TOUCH`
 (each stop). Z and R read StallGuard over SPI, so their DIAG jumpers stay **off**; Focus
-reads it over UART and needs Driver1's DIAG jumper **fitted** (STOP_1).
+and Pitch read it over UART and need their DIAG jumpers **fitted** (Driver1 = STOP_1,
+Driver2 = STOP_2).
 
 **Tune it with arm_bench's Homing tab** (`ros2 run arm_bench motor_test`, bench build):
 
@@ -98,7 +99,10 @@ reads it over UART and needs Driver1's DIAG jumper **fitted** (STOP_1).
    - "caught by the backstop" in the result: the drop came late (lower `drop`, `filter` or
      `confirm`, or slow `speed`);
    - `low_baseline`: raise `sgt` (TMC5160);
-   - `diag_high` (Focus): DIAG jumper missing, or SGTHRS so high DIAG is already set.
+   - `diag_high` (Focus, Pitch): DIAG jumper missing, or SGTHRS so high DIAG is already set.
+   - Pitch (camera-back, D-41 reopened): the camera's weight changes the load as it tilts
+     over the top, so watch the long first search for an early (false) stall; raise `drop`
+     if it stops short.
 4. The tab suggests `drop`, `max_spread` and (Focus) `sgt`; try them from the boxes, then
    copy what works into arm.yaml by hand. Repeat from a few starting points: `pos=` should
    repeat to a step or two.
@@ -106,12 +110,13 @@ reads it over UART and needs Driver1's DIAG jumper **fitted** (STOP_1).
 Scans (**Scan toward/away**) are bench-build `SGSCAN` moves that just stream readings, for
 the free-running level (e.g. Z going down vs up).
 
-### Gate homing (Theta, Yaw and Pitch, D-40)
+### Gate homing (Theta and Yaw, D-40)
 
 Each joint has a slotted optical gate (HESAI A110, 5 V) and a small tab on the moving part.
 Homing finds where the tab trips the gate: that position is the joint's `gate_at` in
-arm.yaml. Theta and Yaw home **clockwise seen from the top**, Pitch **camera down**
-(`direction: -1` for all three). Gates are read only while homing.
+arm.yaml. Theta and Yaw home **clockwise seen from the top** (`direction: -1`). Pitch used
+to home camera-down to a gate on DIAG2; it now homes **camera back** into its hard stop by
+stall (D-41, reopened 2026-12-14), so unplug its gate. Gates are read only while homing.
 
 **Wiring.** Plug each gate into its joint's first slot's DIAG connector. The connectors are
 3-pin, **5V / GND / signal**: match the gate's V / G / S (check the labels: a reversed plug
@@ -122,7 +127,7 @@ driver's DIAG output fights the gate.
 |---|---|---|---|
 | Theta | DIAG7 | PG15 | under Driver7: **remove** |
 | Yaw | DIAG3 | PG11 | under Driver3: **remove** |
-| Pitch | DIAG2 | PG10 | under Driver2: **remove** |
+| Pitch (stall, D-41) | nothing (gate unplugged) | PG10 | under Driver2: **keep** |
 | Focus (stall, D-36) | DIAG1 | PG9 | under Driver1: **keep** |
 
 Z and R stall over SPI and use no DIAG connector.
@@ -203,7 +208,7 @@ The whole firmware is one Arduino sketch, `arm_firmware_v3/`:
 |---|---|---|---|---|---|
 | Driver0 | spare | | | | STOP_0 spare (e-stop later) |
 | Driver1 | Focus | TMC2209 | 24 V | UART | STOP_1 = its DIAG (stall), jumper fitted |
-| Driver2 | Pitch | TMC2209 | 24 V | UART | STOP_2 = Pitch's optical gate (DIAG2), jumper removed |
+| Driver2 | Pitch | TMC2209 | 24 V | UART | STOP_2 = its DIAG (stall), jumper fitted |
 | Driver3 | Yaw | TMC2209 | 24 V | UART | STOP_3 = Yaw's optical gate (DIAG3), jumper removed |
 | Driver4 | R | TMC5160T Pro | 24 V | SPI | STOP_4 |
 | Driver5 | Z2 | TMC5160T Pro | 24 V | SPI | none (STOP_5 spare) |
@@ -223,8 +228,8 @@ Check all of these against the BTT Octopus manual for this board.
 - [ ] A large capacitor (≥1000 µF, ≥35 V) across the motor supply: the NEMA 23s push
       voltage back onto the shared 24 V rail when they slow down.
 - [ ] Each slot's mode jumpers match its driver: SPI for Driver4–7, UART for Driver1–3.
-- [ ] DIAG jumpers removed on every slot except Driver1 (Focus), which keeps its DIAG
-      jumper: focus will home by stall (D-36).
+- [ ] DIAG jumpers removed on every slot except Driver1 (Focus) and Driver2 (Pitch), which
+      keep their DIAG jumpers: they home by stall (D-36, D-41).
 - [ ] Driver orientation in the sockets (EN pin to EN): a reversed driver is destroyed.
 - [ ] `kRSense5160` in the `.ino`'s Settings section (0.075 Ω, from BTT's wiki) matches the sense resistors
       on the TMC5160T Pro (marked R075; an R022 board needs 0.022). If the code's value is

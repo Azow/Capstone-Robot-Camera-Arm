@@ -820,7 +820,7 @@ def test_old_firmware_cannot_home_to_gates(config, tmp_path):
     sim = _HelloSim(lambda v: v.update(homing='stall'))
     bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=logs.append)
     _poll_until(bridge, lambda: bridge.connected and bridge.board)
-    assert bridge.homeable == ['Z', 'R', 'FOCUS']
+    assert bridge.homeable == ['Z', 'R', 'PITCH', 'FOCUS']
     assert not sim.home_gate
     assert any('cannot home Yaw (gate homing' in m for m in logs)
     assert bridge.enable(True)[0]

@@ -8,9 +8,10 @@ Origin first, then range, for every joint. The origin is the pose the arm starts
       the gate trips again, then a turn back (unwinds the cables), twice: steps per trip = one
       turn (steps_per_unit). Jog to
       the origin, Set origin here: gate_at. No limits.
-  PITCH (optical gate, its lowest point): Home to the gate, jog to level, Mark level (0):
-      the origin, gate_at. Jog to straight down, Mark the second angle (-90 deg, editable):
-      steps_per_unit. Limits stay as arm.yaml has them.
+  PITCH (stall into its camera-back stop; or an optical gate): Home, jog to level, Mark
+      level (0): the origin, stop_at (gate_at). Jog to straight down, Mark the second angle
+      (-90 deg, editable): steps_per_unit. A stall also gives the limit on the stop's side
+      (stop_limit); the other limit stays as arm.yaml has it.
   Z (homes UP into its top stop): drive down into the base (stall), jog up to the origin
       (the belt just tensioned, the arm just lifting), Set origin here. Find the top (HOME):
       stop_at, then it drives back to the origin to check; jog and Set origin here again to
@@ -48,6 +49,7 @@ SCAN_FACTOR = 1.25        # a drive to a hard stop goes at most search x this
 JOG_ORIGIN = ('Z',)       # stall joints whose origin is jogged to (the rest: stall = origin)
 FULL_TURN = ('THETA', 'YAW')   # gate joints that turn all the way round (PITCH can't:
                                # arm.yaml calls it continuous only for now)
+MARK_JOINTS = ('PITCH',)       # origin = level, marked by hand, whichever way it homes
 
 # Z's min. The bottom stall is past the point where the carriage meets the base by the belt
 # slack, so it can't be trusted for a limit; the origin (just lifting off) is the lowest safe
@@ -64,6 +66,8 @@ def kind(joint):
     h = joint.homing
     if h is None:
         return None
+    if joint.name in MARK_JOINTS:
+        return 'marks'
     if h.method == 'gate':
         return 'turn' if joint.name in FULL_TURN else 'marks'
     if joint.name in JOG_ORIGIN:
@@ -201,7 +205,16 @@ def compute(joint, cal, lens=None):
         r.todo.insert(0, 'Home' if k in ('stall', 'focus') else 'Set origin here')
         return r
 
-    if k in ('turn', 'marks'):
+    if k == 'marks' and h.method != 'gate':
+        if cal.stop is None:
+            r.todo.insert(0, 'Home')
+        else:
+            stop_at = value(cal.stop)
+            r.values[('homing', 'stop_at')] = round(stop_at, 5)
+            r.notes[('homing', 'stop_at')] = (f'{math.degrees(stop_at):.2f} deg from the '
+                                              'origin')
+            stop_limit(joint, stop_at, r)
+    elif k in ('turn', 'marks'):
         if cal.gate is None:
             r.todo.insert(0, 'Home to the gate')
         else:
@@ -290,7 +303,19 @@ def offset_result(joint, offset):
         r.notes[('homing', key)] = f'{what} is {offset * 1000:.1f} mm from the origin'
     else:
         r.notes[('homing', key)] = f'{what} is {math.degrees(offset):.2f} deg from the origin'
+    if kind(joint) == 'marks' and key == 'stop_at':
+        stop_limit(joint, offset, r)
     return r
+
+
+def stop_limit(joint, stop_at, r):
+    """PITCH homing by stall: arm_config wants the limit on the stop's side between where
+    homing ends (stop_at - direction x backoff) and the stop. Put it where homing ends, into
+    Result `r`."""
+    h = joint.homing
+    side = 'max' if h.direction > 0 else 'min'
+    r.values[(side,)] = round(stop_at - h.direction * h.backoff, 5)
+    r.notes[(side,)] = 'where homing ends, backoff inside the stop'
 
 
 def _fmt(v):
@@ -465,7 +490,9 @@ class Calibrator:
         before = cal.gate
         cal.shift(stop_pos - trip)
         k = kind(j)
-        if k in ('turn', 'marks'):
+        if k == 'marks' and j.homing.method != 'gate':
+            cal.stop = stop_pos
+        elif k in ('turn', 'marks'):
             if turn and before is not None:
                 # The unwind turned back a turn between the two trips: add it back in.
                 cal.turns.append(abs(trip - before - self.unwound))

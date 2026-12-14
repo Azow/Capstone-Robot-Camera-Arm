@@ -93,12 +93,13 @@ const char* const kJointNames[kJointCount] = {"THETA", "Z", "R", "YAW", "PITCH",
 // first COMMIT, then fixed until reset: the pins and driver objects are set up once.
 //   - A joint's endstop is the STOP_n matching its FIRST driver's slot (jointEndstop()), so Z1
 //     is listed before Z2.
-//   - FOCUS has no optical switch: its slot keeps the DIAG jumper so its STOP_n reads the
-//     driver's stall output (D-36). Moving FOCUS to another slot in arm.yaml also means moving
-//     that jumper on the board. Remove the DIAG jumper on every other slot.
-//   - THETA, YAW and PITCH home to optical gates (D-40) wired to their first slot's DIAG
-//     connector (THETA DIAG7, YAW DIAG3, PITCH DIAG2): with the jumper fitted the driver's
-//     DIAG output would fight the gate.
+//   - FOCUS and PITCH have no optical switch: they home by stall (D-36), so their slots
+//     (Driver1, Driver2) keep the DIAG jumper and their STOP_n reads the TMC2209's stall
+//     output (the backstop). Moving either to another slot in arm.yaml also means moving that
+//     jumper on the board. Remove the DIAG jumper on every other slot.
+//   - THETA and YAW home to optical gates (D-40) wired to their first slot's DIAG connector
+//     (THETA DIAG7, YAW DIAG3): with the jumper fitted the driver's DIAG output would fight
+//     the gate.
 //   - Drivers on one joint always get the same steps and must have the same current and
 //     microsteps (D-12). Every motor is 1.8 deg; hold current is half the run current
 //     (TMCStepper's default hold multiplier).
