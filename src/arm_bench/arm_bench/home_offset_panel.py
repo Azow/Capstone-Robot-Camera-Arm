@@ -84,10 +84,11 @@ class HomeOffsetPanel(QWidget):
         self.home_button.clicked.connect(self._home)
         self.stop_button = QPushButton('Stop (Esc)')
         self.stop_button.clicked.connect(window.stop)
-        self.double_button = QPushButton('Double home (top, then bottom)')
-        self.double_button.setToolTip('Testing (bench build): Home up into the top stop, then '
-                                      'drive down until it stalls on the bottom stop, and '
-                                      'show both stops and the travel. Ends at the bottom.')
+        self.double_button = QPushButton('Double home (both stops)')
+        self.double_button.setToolTip('Testing: Home into the homing stop, then into the stop '
+                                      'at the other end (Z: drives down until it stalls, bench '
+                                      'build; Focus: a second home the other way, with touches), '
+                                      'and show both stops and the travel between them.')
         self.double_button.clicked.connect(self._double_home)
         self.bounds = _mono(QLabel(''))
         self.bounds.setWordWrap(True)
@@ -341,9 +342,9 @@ class HomeOffsetPanel(QWidget):
                 self.turns_text.setText(text)
         bounds = self.ho.bounds.get(i)
         self.bounds.setText('' if bounds is None else
-                            f'top    {_show(j, bounds.top)}\n'
-                            f'bottom {_show(j, bounds.bottom)}\n'
-                            f'travel {_show(j, bounds.travel)}')
+                            f'homing stop {_show(j, bounds.top)}\n'
+                            f'far stop    {_show(j, bounds.bottom)}\n'
+                            f'travel      {_show(j, bounds.travel)}')
         for widget in (self.minus, self.plus, self.go_origin_button):
             widget.setEnabled(on and homed)
         self.use_button.setEnabled(idle and homed)

@@ -312,7 +312,7 @@ joints:
       drop: 0.4
       filter: 2
       confirm: 2
-      sgt: 30                    # GUESS, SGTHRS: DIAG at SG <= 60
+      sgt: 0                     # no DIAG backstop: the learned-baseline drop alone (as FOCUS)
       current_ma: 1200           # GUESS: under the 1500 run current, enough to lift the camera
     # To go back to the optical gate (D-40; camera down, the jumper off Driver2, the gate
     # plugged into DIAG2), replace the homing: block above with:
@@ -334,7 +334,8 @@ joints:
     # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A
     # rated, 4.5 ohm, 6.5 mH. NOTE: 1000 mA is ABOVE that rating; kept as decided.
     # 0.8 module 60-tooth brass gear on the motor (McMaster 2664N467). Lens gear ~108 teeth is
-    # ESTIMATED from the CAD (lens modeled without teeth): count the teeth on the real lens.
+    # estimated from the CAD; CONFIRMED 2026-12-14: the whole 300 deg throw measured 4800
+    # steps stop to stop (= 916.73 steps/rad, what 60:108 gives).
     # The whole 300 deg throw is 1.5 motor turns, and ends in hard stops on the lens.
     # No optical switch: focus homes into the infinity stop by stall detection (D-36). Its
     # slot keeps the DIAG jumper, so STOP_n reads the driver's stall output: moving FOCUS to
@@ -349,7 +350,7 @@ joints:
     max_velocity: 3.0
     max_accel: 10.0
     microsteps: 16
-    transmission: {motor_teeth: 60, joint_teeth: 108}      # lens gear ESTIMATED
+    transmission: {motor_teeth: 60, joint_teeth: 108}      # confirmed: 4800 steps = 300 deg
     drivers:
       - {name: FOCUS, slot: 1, type: TMC2209, run_current_ma: 1000, invert_dir: false}
     # Focus homes into the lens's INFINITY stop (D-36), ring angle 0. It may start there, so
@@ -373,5 +374,8 @@ joints:
       drop: 0.4
       filter: 2
       confirm: 2
-      sgt: 30                    # SGTHRS: DIAG at SG <= 60
-      current_ma: 180
+      sgt: 0                     # no DIAG backstop (2026-12-14: DIAG read high before any
+                                 # stall, diag_high): the learned-baseline drop alone. >0 = SGTHRS,
+                                 # DIAG at SG <= 2 x sgt, needs the slot's DIAG jumper
+      current_ma: 1000           # = run current (2026-12-14: 180 was too weak to turn the ring
+                                 # while homing). NOTE: above the motor's 0.6 A rating, as run is

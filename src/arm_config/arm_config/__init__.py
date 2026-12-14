@@ -488,6 +488,9 @@ def _homing(name, raw, lo, hi, drivers, gate_blocked_reads=1):
     sgt_lo, sgt_hi = SGT_RANGE[kind]
     if not sgt_lo <= h.sgt <= sgt_hi:
         raise ConfigError(f'{where}: sgt {h.sgt} is outside {sgt_lo}..{sgt_hi} for a {kind}')
+    if kind == 'TMC2209' and h.sgt == 0 and h.drop == 0:
+        raise ConfigError(f'{where}: sgt 0 (no DIAG backstop) and drop 0 (no baseline drop): '
+                          'nothing would see the stall')
     run = drivers[0].run_current_ma
     if not MIN_CURRENT_MA <= h.current_ma <= run:
         raise ConfigError(f'{where}: current_ma {h.current_ma} is outside '

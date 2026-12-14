@@ -528,6 +528,11 @@ class Bench:
         except ValueError as e:
             return False, str(e)
         name, h = tuned.name, tuned.homing
+        if stop and tuned.drivers[0].type == 'TMC2209' and h.sgt == 0:
+            # SGSCAN stops a TMC2209 only on its DIAG backstop: with none it would drive on
+            # into the hard stop until `steps` run out.
+            return False, (f'{name}: driving to a stop needs the DIAG backstop on a TMC2209: '
+                           'set sgt above 0 (SGTHRS, and fit the slot\'s DIAG jumper)')
         rate = max(1, round(h.speed * abs(tuned.steps_per_unit)))
         accel = max(1, round(h.accel * abs(tuned.steps_per_unit)))
         args = (name, int(steps), rate, accel, h.current_ma, h.sgt, int(stop))

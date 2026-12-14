@@ -82,9 +82,9 @@ def test_driver_table_order():
                         '- HOMECFG YAW -1 713 3564 28513 47047 0 143 2138 356',
                         '- HOMEGATE YAW 1 3 21',
                         '- HOMECFG PITCH -1 764 1528 15279 15279 -6188 191 573 573',
-                        '- HOMESG PITCH 30 1200 40 2 2 8 3 57',
+                        '- HOMESG PITCH 0 1200 40 2 2 8 3 57',
                         '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
-                        '- HOMESG FOCUS 30 180 40 2 2 8 3 28']
+                        '- HOMESG FOCUS 0 1000 40 2 2 8 3 28']
 
 
 def test_steps_per_unit_override(raw, monkeypatch):
@@ -192,9 +192,9 @@ def test_homing_blocks_turn_into_homecfg_and_homesg_steps():
     assert z.homesg_args() == ('Z', z.homing.sgt, z.homing.current_ma, 40, 3, 2, 16, 3, 40)
     assert r.homing.direction == -1 and r.homing.end == pytest.approx(0.005)
     assert r.homecfg_args()[6] == 0 and r.homecfg_args()[8] == 2400   # stop at step 0
-    assert focus.homing.sgt == 30 and focus.homesg_args()[1] == 30    # a TMC2209's SGTHRS
+    assert focus.homing.sgt == 0 and focus.homesg_args()[1] == 0    # no DIAG backstop
     text = '\n'.join(lines(cfg))
-    assert '- HOMECFG Z 1 3200 4800 24000' in text and '- HOMESG FOCUS 30 180' in text
+    assert '- HOMECFG Z 1 3200 4800 24000' in text and '- HOMESG FOCUS 0 1000' in text
 
 
 def test_blind_distance_grows_with_speed():
@@ -316,6 +316,17 @@ def test_pitch_stall_stop_must_be_past_min(raw):
     raw['joints']['PITCH']['homing']['stop_at'] = -1.5
     with pytest.raises(ConfigError, match='PITCH: homing: the min limit is past the hard stop'):
         _parse(raw)
+
+
+def test_tmc2209_needs_the_drop_or_the_diag_backstop(raw):
+    # sgt 0: no DIAG backstop (no jumper needed), so the learned-baseline drop must be on.
+    h = raw['joints']['FOCUS']['homing']
+    assert h['sgt'] == 0 and h['drop'] > 0
+    h['drop'] = 0
+    with pytest.raises(ConfigError, match='FOCUS: homing: sgt 0 .* drop 0'):
+        _parse(raw)
+    h['sgt'] = 30                          # the backstop alone is allowed
+    assert _parse(raw).joint('FOCUS').homing.sgt == 30
 
 
 def test_gate_homing_is_missing_a_key(raw):

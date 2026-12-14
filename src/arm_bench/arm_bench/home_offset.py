@@ -10,12 +10,17 @@ tab or the Calibrate box), the Calibrate box's Set origin here, Set lower here o
 here re-reference it. A HOME from another tab is noticed (the reading is then dropped); the
 others aren't: Home again here after using them.
 
-Double home (Z only, for testing; bench build, it needs SGSCAN): HOME up into the top stop,
-then drive down (SGSCAN, ends at the stall) into the bottom stop. Both stops are then known
-in the count that HOME set (the top is stop_at), so the bottom reads as a position and the
-travel is top - bottom. The joint is left at the bottom: Use this as the origin there gives
-the stop_at that makes the bottom stall 0 (= the travel). The bottom is a single approach
-(HOME's top is the median of its touches), so it is the rougher of the two.
+Double home (Z, FOCUS; for testing): HOME into the homing stop, then into the stop at the
+other end. Both stops are then known in the count that first HOME set (the homing stop is
+stop_at), so the far stop reads as a position and the travel is the distance between.
+  Z (bench build, it needs SGSCAN): the far half drives down (SGSCAN, ends at the stall) into
+      the bottom stop, a single approach, so it is the rougher of the two. The joint is left
+      at the bottom: Use this as the origin there gives the stop_at that makes it 0.
+  FOCUS (TMC2209: SGSCAN would stop only on the DIAG pin): the far half is a second HOME the
+      other way (arm.yaml's homing, direction reversed, no clearance), with the learned-
+      baseline drop and the touches, as accurate as the first. Its stop is put back into the
+      first HOME's count (calibrate.home_trip, then SETPOS), and arm.yaml's homing values are
+      sent again. The joint is left beside the far stop.
 
 Turn scan (THETA, YAW: calibrate.FULL_TURN; turn_scan.py): a fast clockwise pass finds the
 gate, then 3 measured turns (counterclockwise, clockwise, counterclockwise), each fast round
@@ -37,18 +42,18 @@ from arm_bridge import protocol as p
 
 from arm_bench import calibrate, turn_scan
 
-DOUBLE_HOME = ('Z',)    # joints with the Double home button (top stop, then bottom stop)
+DOUBLE_HOME = ('Z', 'FOCUS')   # joints with the Double home button (both stops)
 
 
 @dataclass(frozen=True)
 class Bounds:
     """A double home's result, joint units in the count HOME set."""
-    top: float             # the top stop (= arm.yaml's stop_at)
-    bottom: float          # the bottom stop
+    top: float             # the homing stop (= arm.yaml's stop_at); Z: its top
+    bottom: float          # the stop at the other end; Z: its bottom
 
     @property
     def travel(self):
-        return self.top - self.bottom
+        return abs(self.top - self.bottom)
 
 
 class HomeOffset:
@@ -66,7 +71,8 @@ class HomeOffset:
         self.message = ''
         self.failed = False
         self.double = None             # joint index while a double home runs
-        self.scanning = False          # ...and it is on its way down
+        self.scanning = False          # ...and it is on its way down (Z)
+        self.far = None                # ...and it is homing the other way (FOCUS): its stop_pos
         self.bounds = {}               # joint index -> Bounds of its last double home
         self.turn = None               # the turn_scan.TurnScan in progress
         self.turn_results = {}         # joint index -> calibrate.Result (steps_per_unit)
@@ -105,7 +111,8 @@ class HomeOffset:
         return True, message
 
     def double_home(self, joint_index):
-        """Z: HOME up into the top stop, then SGSCAN down into the bottom stop (tick())."""
+        """HOME into the homing stop, then into the far stop (tick()): Z by SGSCAN down,
+        FOCUS by a second HOME the other way."""
         j = self.joint(joint_index)
         if j.name not in DOUBLE_HOME or j.homing is None or j.homing.method != 'stall':
             return False, f'Double home is for {", ".join(DOUBLE_HOME)} only'
@@ -113,7 +120,7 @@ class HomeOffset:
         ok, message = self.home(joint_index)
         if ok:
             self.double = joint_index
-            self._say(f'Double home: homing {j.name} up to its top stop...')
+            self._say(f'Double home: homing {j.name} into its homing stop...')
         return ok, message
 
     def _scan_down(self, joint_index):
@@ -135,6 +142,70 @@ class HomeOffset:
         self._last_run[joint_index] = self.run   # our own run: the count stays ours
         self._say(f'Double home: {j.name} is at the top; driving down to the bottom stop...')
         return True, ''
+
+    def _far_by_home(self, joint):
+        """The far half is a reversed HOME (TMC2209: SGSCAN stops only on DIAG)."""
+        return joint.drivers[0].type == 'TMC2209'
+
+    def _home_far(self, joint_index):
+        """FOCUS's far half: HOME the other way with arm.yaml's homing reversed. Its stop is
+        called the limit on that side (any value would do: _homed_far() shifts it back)."""
+        b = self.bench
+        j = self.joint(joint_index)
+        h = j.homing
+        far = j.limit_max if h.direction < 0 else j.limit_min
+        try:
+            b.bridge._read_status()       # the board is IDLE again after HOMED
+        except Exception as e:   # noqa: BLE001 - LinkError, or not connected
+            return False, f'No status: {e}'
+        ok, message = b.home_trace(joint_index, {'direction': -h.direction, 'stop_at': far,
+                                                 'clearance': 0.0})
+        if not ok:
+            b.reset_homing(joint_index)
+            return False, message
+        self.run = b.tune_run
+        self.run_joint = joint_index
+        self.far = j.to_steps(far)
+        self._last_run[joint_index] = self.run   # our own run: the count stays ours
+        self._say(f'Double home: {j.name} found its homing stop; homing the other way into '
+                  'the far stop...')
+        return True, ''
+
+    def _homed_far(self, joint_index, run, stop_pos):
+        """The reversed HOME finished: put the count back into the first HOME's (the board
+        now calls the far stop stop_pos), send arm.yaml's homing again, keep the bounds."""
+        b = self.bench
+        j = self.joint(joint_index)
+        b.reset_homing(joint_index)
+        if run.result is None or run.result.name != p.HOMED:
+            self.homed.discard(joint_index)
+            return False, (b.bridge.message or 'The far home failed') + ': Home again'
+        try:
+            trip = calibrate.home_trip(run, stop_pos)   # the far stop, in the first count
+            b.bridge._read_status()
+        except Exception as e:   # noqa: BLE001 - ValueError, LinkError
+            self.homed.discard(joint_index)
+            return False, f'{e}: Home again'
+        steps = list(b.steps)
+        steps[joint_index] += round(trip - stop_pos)
+        reply = b._request('SETPOS', *steps)
+        if reply is None or not reply.ok:
+            self.homed.discard(joint_index)
+            return False, 'SETPOS refused: Home again'
+        b.bridge._read_status()
+        bounds = Bounds(top=j.homing.stop_at, bottom=j.to_units(round(trip)))
+        self.bounds[joint_index] = bounds
+        text = (f'{j.name}: homing stop {self._show(j, bounds.top)}, far stop '
+                f'{self._show(j, bounds.bottom)}, travel {self._show(j, bounds.travel)}')
+        throw = float((b.arm_config.lens or {}).get('throw_deg', 0)) if j.kind == 'focus' \
+            else 0
+        if throw:
+            text += f' (lens.yaml throw_deg {throw:g})'
+        return True, text + '.'
+
+    @staticmethod
+    def _show(j, value):
+        return f'{value * 1000:.1f} mm' if j.unit == 'm' else f'{math.degrees(value):.2f} deg'
 
     def _scanned(self, joint_index, run):
         """The drive down finished: SETPOS the joint where it stopped (a stall makes the board
@@ -291,6 +362,12 @@ class HomeOffset:
         self.run = None
         self.run_joint = None
         j = self.joint(i)
+        if self.far is not None:
+            stop_pos, self.far = self.far, None
+            self.double = None
+            ok, message = self._homed_far(i, run, stop_pos)
+            self._say(message, failed=not ok)
+            return
         if self.scanning:
             self.double = None
             self.scanning = False
@@ -310,7 +387,8 @@ class HomeOffset:
         self.homed.add(i)
         self._last_run[i] = run
         if self.double == i:
-            ok, message = self._scan_down(i)
+            ok, message = (self._home_far(i) if self._far_by_home(j) else
+                           self._scan_down(i))
             if not ok:
                 self.double = None
                 self._say(f'Double home: {message}', failed=True)

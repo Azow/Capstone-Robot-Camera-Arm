@@ -170,7 +170,7 @@ def test_double_home_finds_both_z_stops(bench):
     i = _index(b, 'Z')
     j = b.arm_config.joints[i]
     ho = HomeOffset(b)
-    assert not ho.double_home(_index(b, 'R'))[0]          # Z only
+    assert not ho.double_home(_index(b, 'R'))[0]          # Z and FOCUS only
     assert ho.double_home(i)[0]
     _wait(b, ho)
     assert not ho.failed, ho.message
@@ -187,6 +187,37 @@ def test_double_home_finds_both_z_stops(bench):
     assert ho.reading(i) == pytest.approx(bounds.bottom, abs=1e-9)
     assert ho.offset(i) == pytest.approx(bounds.travel)
     assert 'travel' in ho.message
+
+
+def test_double_home_finds_both_focus_stops_by_two_homes(bench):
+    # Focus (TMC2209, sgt 0): the far half is a second HOME the other way (arm.yaml's homing
+    # reversed), put back into the first HOME's count. The pretend board puts a HOME's stop
+    # at its stop_pos: here the far limit, where _home_far() says the far stop is.
+    b, sim = bench
+    i = _index(b, 'FOCUS')
+    j = b.arm_config.joints[i]
+    # Its pretend far stop (pretend_world) sits just past the far limit, on the side the
+    # pretend board calls "away from the homing stop": with the HOME reversed it would be
+    # behind the joint as it backs off. Leave only the HOME's own stop.
+    sim.far_stops.pop(i)
+    ho = HomeOffset(b)
+    assert ho.double_home(i)[0]
+    _wait(b, ho)
+    assert not ho.failed, ho.message
+    bounds = ho.bounds[i]
+    full_step = j.microsteps / abs(j.steps_per_unit)
+    assert bounds.top == j.homing.stop_at == 0.0                 # the infinity stop
+    # The pretend StallGuard reading sags a few full steps before each stop, so both stalls
+    # come a little early (as in test_calibrate's far stop): within a few percent.
+    assert bounds.bottom == pytest.approx(j.limit_max, rel=3e-2)
+    assert bounds.travel == pytest.approx(bounds.bottom - bounds.top)
+    assert 'travel' in ho.message and 'throw_deg' in ho.message
+    # Its count is still the first HOME's: it ended backoff short of the far stop.
+    assert i in ho.homed and b.position_known(i)
+    assert ho.reading(i) == pytest.approx(bounds.bottom - j.homing.backoff, abs=full_step)
+    # arm.yaml's homing is back on the board (direction -1: the infinity stop).
+    assert sim.home_cfg[i]['dir'] == calibrate.board_dir(j)
+    assert sim.home_cfg[i]['stop'] == j.to_steps(j.homing.stop_at)
 
 
 @pytest.mark.parametrize('turns, home_first', [(3, True), (1, False)])

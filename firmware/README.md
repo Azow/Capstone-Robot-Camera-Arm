@@ -81,9 +81,12 @@ backstop level, 2 × SGTHRS).
 Ends with `! HOMED joint=<j> pos=<n> searched=<n> touches=<offsets> spread=<n> hard=<n> base=<n> noise=<n>` or
 `! FAULT code=HOME_FAILED joint=<j> reason=no_stall|spread|low_baseline|no_answer|diag_high ...`.
 `STOP` aborts it. `HOME <joint> TRACE` also streams `! SG` (each reading) and `! TOUCH`
-(each stop). Z and R read StallGuard over SPI, so their DIAG jumpers stay **off**; Focus
-and Pitch read it over UART and need their DIAG jumpers **fitted** (Driver1 = STOP_1,
-Driver2 = STOP_2).
+(each stop). Z and R read StallGuard over SPI, so their DIAG jumpers stay **off**. Focus
+and Pitch read it over UART; with `sgt: 0` (arm.yaml now, 2026-12-14) they use only the
+learned-baseline drop and no DIAG pin, so their jumpers don't matter. `sgt` > 0 adds the
+DIAG backstop (SGTHRS) and needs the slot's DIAG jumper **fitted** (Driver1 = STOP_1,
+Driver2 = STOP_2); the Calibrate box's "Find the far stop" needs it, since a TMC2209's
+SGSCAN stops only on DIAG.
 
 **Tune it with arm_bench's Homing tab** (`ros2 run arm_bench motor_test`, bench build):
 

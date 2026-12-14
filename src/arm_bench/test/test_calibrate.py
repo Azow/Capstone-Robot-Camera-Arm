@@ -254,14 +254,22 @@ def test_z_down_origin_top_and_back(cal_bench):
     assert calibrate.check(str(CONFIG), 'Z', r.values) is None
 
 
-def test_r_and_focus_home_then_far_stop(cal_bench):
+def test_r_and_focus_home_then_far_stop(cal_bench, monkeypatch):
     b, c, sim = cal_bench
     for name in ('R', 'FOCUS'):
         i = _index(b, name)
         j = b.arm_config.joints[i]
-        _run(b, c, c.home(i))
+        _run(b, c, c.home(i))          # Focus: sgt 0, the learned-baseline drop alone
         cal = c.cal(i)
         assert cal.origin == 0 and cal.stop == 0
+        if name == 'FOCUS':
+            # Driving into the far stop needs the DIAG backstop (sgt > 0) on a TMC2209.
+            assert j.homing.sgt == 0
+            ok, message = c.find_far(i)
+            assert not ok and 'needs the DIAG backstop' in message
+            tuned = b.tuned_joint
+            monkeypatch.setattr(b, 'tuned_joint',
+                                lambda k, o=None: tuned(k, {**(o or {}), 'sgt': 30}))
         _run(b, c, c.find_far(i))
         assert b.steps[i] == j.to_steps(j.homing.end)    # back at the homing end
         r = calibrate.compute(j, cal, b.arm_config.lens)
