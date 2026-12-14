@@ -93,15 +93,16 @@ class HomeOffsetPanel(QWidget):
         self.bounds.setWordWrap(True)
         self.turns_button = QPushButton('Turn scan')
         self.turns_button.setToolTip(
-            'Home, then at the slow homing speed: clockwise through the gate the turns below '
-            '(edge A to edge A), on past the tab, then back counterclockwise the same turns '
-            '(edge B to edge B). Needs stops= in STATUS (current bench firmware). Gives '
-            'steps_per_unit. Esc stops.')
+            'A fast clockwise pass finds the gate, then the turns below alternate '
+            'counterclockwise, clockwise, ...: each fast (2x the homing speed) round the turn '
+            'and at the homing speed for 10 deg either side of the gate (edge to the same edge '
+            'a turn on). Then fast back to the start. Needs stops= in STATUS (current bench '
+            'firmware). Gives steps_per_unit. Esc stops.')
         self.turns_button.clicked.connect(self._turns)
         self.turns_count = QSpinBox()
         self.turns_count.setRange(1, turn_scan.MAX_TURNS)
-        self.turns_count.setValue(1)
-        self.turns_count.setSuffix(' turn(s) each way')
+        self.turns_count.setValue(turn_scan.SLOW_TURNS)
+        self.turns_count.setSuffix(' measured turn(s)')
         self.turns_text = QLabel('')
         self.turns_text.setWordWrap(True)
         self.turns_text.setTextInteractionFlags(Qt.TextSelectableByMouse)

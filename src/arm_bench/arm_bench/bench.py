@@ -341,17 +341,23 @@ class Bench:
 
     def move_to(self, joint_index, target_steps, speed, accel):
         """Move one joint to target_steps at speed/accel (display units)."""
+        return self.move_legs(joint_index, [(target_steps, speed, accel)])
+
+    def move_legs(self, joint_index, legs):
+        """Move one joint through [(target_steps, speed, accel)] (display units) in one run:
+        each leg ramps up and down to rest, then the next starts at once."""
         steps = self.steps
         if steps is None:
             return False, 'Not connected'
         why = self._can_move(joint_index)
         if why:
             return False, why
-        v, a = self._rates(joint_index, speed, accel)
-        if not 0 < v <= MAX_TEST_RATE or a <= 0:
-            return False, f'Speed must be above 0 and at most {MAX_TEST_RATE} steps/s'
         b = profile.SegmentBuilder(steps, joint_index)
-        b.move_to(target_steps, v, a)
+        for target_steps, speed, accel in legs:
+            v, a = self._rates(joint_index, speed, accel)
+            if not 0 < v <= MAX_TEST_RATE or a <= 0:
+                return False, f'Speed must be above 0 and at most {MAX_TEST_RATE} steps/s'
+            b.move_to(target_steps, v, a)
         if not b.segments:
             return False, 'Already there'
         name = self.config.joints[joint_index].urdf_name
