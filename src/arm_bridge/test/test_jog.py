@@ -28,7 +28,7 @@ def model():
 def jogger(model):
     config = load_config(CONFIG)
     j = Jogger(JogGeometry.from_model(model), jog_limits(config, model), DT)
-    j.start([0.5, 0.0, 0.2, 0.3, 0.0, 1.0])   # Theta, Z, R, Yaw, Pitch, Focus
+    j.start([0.5, 0.0, 0.12, 0.3, 0.0, 1.0])  # Theta, Z, R, Yaw, Pitch, Focus
     return j
 
 
@@ -66,14 +66,15 @@ def test_brake_speed_stops_on_the_limit():
 def test_straight_line_stays_straight(jogger):
     start = wrist(jogger)
     points = []
-    for _ in range(100):
+    steps = 40                                # 0.8 s: inside R's 200 mm
+    for _ in range(steps):
         jogger.step([-1, 0, 0, 0, 0, 0])      # -x: away from the Theta axis, from this pose
         points.append(wrist(jogger))
     points = np.array(points)
     assert np.max(np.abs(points[:, 1] - start[1])) < 1e-4    # y stays put (< 0.1 mm)
     # 0.1 m/s lateral speed, reached at the 0.3 m/s^2 lateral accel (camera limits).
     reach = 0.1 / 0.3
-    assert start[0] - points[-1, 0] == pytest.approx(0.1 * (2 - reach / 2), abs=1e-3)
+    assert start[0] - points[-1, 0] == pytest.approx(0.1 * (steps * DT - reach / 2), abs=1e-3)
 
 
 def start_line(jogger, x0, y0):
@@ -83,12 +84,15 @@ def start_line(jogger, x0, y0):
                   0.0, 0.0, 1.0])
 
 
+EDGE = 0.17    # crossings run x = -EDGE..EDGE: inside R's reach (wrist 25..225 mm out)
+
+
 def cross_the_reach(jogger, offset):
-    """Drive +x across the reach from x = -0.3, passing `offset` from the Theta axis.
+    """Drive +x across the reach from x = -EDGE, passing `offset` from the Theta axis.
     Returns the wrist points and the joint velocities after each step."""
-    start_line(jogger, -0.3, offset)
+    start_line(jogger, -EDGE, offset)
     points, qds = [], []
-    while not points or points[-1][0] < 0.3:
+    while not points or points[-1][0] < EDGE:
         jogger.step([1, 0, 0, 0, 0, 0])
         points.append(wrist(jogger))
         qds.append(list(jogger.qd))
@@ -120,15 +124,16 @@ def test_constant_speed_across_the_reach(jogger):
 
 
 def test_slows_only_where_the_joints_need_it_and_stays_straight(jogger):
-    """Passing 3 cm from the Theta axis needs more of Theta/Yaw than max_accel allows at
-    0.1 m/s: it slows along the line around the middle, and the line stays straight."""
-    points, qds = cross_the_reach(jogger, 0.03)
+    """Passing 3.5 cm from the Theta axis (R's min keeps the wrist about 3 cm out) needs more
+    of Theta/Yaw than max_accel allows at 0.1 m/s: it slows along the line around the middle,
+    and the line stays straight."""
+    points, qds = cross_the_reach(jogger, 0.035)
     v = speeds(points)
-    assert np.max(np.abs(points[:, 1] - 0.03)) < 1e-5
+    assert np.max(np.abs(points[:, 1] - 0.035)) < 1e-5
     assert v.min() < 0.07
     middle = np.abs(points[1:, 0]) < 0.03
     far = np.abs(points[1:, 0]) > 0.15
-    assert v[middle].max() < 0.08
+    assert v[middle].max() < 0.09
     assert np.allclose(v[far & (np.arange(len(v)) > 0.4 / DT)], 0.1, atol=1e-6)
     assert_joint_accels_hold(jogger, qds)
     for qd in qds:
@@ -139,7 +144,7 @@ def test_slows_only_where_the_joints_need_it_and_stays_straight(jogger):
 def test_lateral_accel_is_one_vector_limit(jogger):
     """Reversing or turning at full speed: the x/y velocity changes by at most the lateral
     accel each step, whichever way it turns."""
-    start_line(jogger, -0.25, 0.15)
+    start_line(jogger, -0.12, 0.08)
     a = jogger.lim.cam_accel[0]
     prev = np.zeros(2)
     for request in ([1, 0], [-1, 0], [0, 1], [0.7, -0.7], [0, 0]):
@@ -153,7 +158,7 @@ def test_lateral_accel_is_one_vector_limit(jogger):
 
 def test_pan_gives_way_to_the_heading_lock_near_the_axis(jogger):
     """Panning hard while passing close to the axis: Yaw stays within its limits."""
-    start_line(jogger, -0.3, 0.03)
+    start_line(jogger, -EDGE, 0.03)
     prev = 0.0
     for k in range(round(5.0 / DT)):
         jogger.step([1, 0, 0, 1 if (k // 25) % 2 else -1, 0, 0])

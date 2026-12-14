@@ -201,8 +201,12 @@ joints:
     urdf_name: R
     kind: prismatic
     continuous: false
-    min: 0.0
-    max: 0.39
+    # 200 mm of travel from the origin (0 = the retracted stop, where homing finds it) to
+    # the far stop (2026-12-14). Limits 5 mm inside each stop: normal moves stay in them,
+    # only homing goes past (it ends 5 mm out, on min). So 0 (the RViz start pose) is outside
+    # the limits: a path or move to R = 0 is refused.
+    min: 0.005
+    max: 0.195
     home: 0.0
     max_velocity: 0.45
     max_accel: 0.3
@@ -218,7 +222,7 @@ joints:
       fast_speed: 0.1
       speed: 0.04
       accel: 0.5
-      search: 0.45               # the whole range (0..0.39), the clearance and a little more
+      search: 0.26               # the whole range (0..0.2), the clearance and a little more
       stop_at: 0.0               # fully retracted = R's min and home
       backoff: 0.005
       clearance: 0.03
