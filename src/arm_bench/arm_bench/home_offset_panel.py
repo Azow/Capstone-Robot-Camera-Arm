@@ -1,24 +1,43 @@
 """The "Home & offset" tab: home one joint, jog it to the origin (the RViz start pose), and
 get the homing offset (gate_at / stop_at) to paste into arm.yaml. home_offset.py has the
 logic; calibrate.py the math and the YAML.
+
+FOCUS also gets the Focus calibration box: the ring angle that makes a target sharp at each
+of several distances, as lens.yaml's table points (focus_cal.py, focus_plot.py).
 """
 
 import math
+import os
 
-from python_qt_binding.QtCore import Qt
+from python_qt_binding.QtCore import QTimer, Qt
 from python_qt_binding.QtGui import QFont
 from python_qt_binding.QtWidgets import (
-    QApplication, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
+    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from arm_bench import calibrate, turn_scan
+from arm_bench.bench import MAX_TEST_RATE, steps_to_display
 from arm_bench.endstop_plot import EndstopPlot
 from arm_bench.endstop_trace import ENDSTOPS_PERIOD_S, SOURCE_STATUS, WINDOW_S, EndstopTrace
+from arm_bench.focus_cal import FocusCalibration
+from arm_bench.focus_plot import FocusPlot
 from arm_bench.home_offset import DOUBLE_HOME, HomeOffset
 
 ROTARY_STEPS = (0.1, 1.0, 5.0, 15.0, 45.0)   # deg
 LINEAR_STEPS = (0.1, 1.0, 5.0, 20.0, 50.0)   # mm
+FOCUS_STEPS = (0.1, 0.5, 1.0, 5.0, 15.0)     # deg: sharp focus needs fine steps
+FOCUS_FILE = 'focus_calibration.csv'          # next to results.csv
+
+FOCUS_HELP = ('Home Focus (0 = infinity stop). Pick a distance, put a target that far from the '
+              'sensor-plane mark, jog with + until sharp, Record. Then Copy YAML into lens.yaml.')
+FOCUS_TIP = ('Always finish with + (from the infinity side): if you go past sharp, back off '
+             "with - and come in with + again, so gear backlash doesn't shift the reading.\n"
+             'Record again for a repeat: the mean is used, and Spread shows how repeatable it '
+             'was.\nCopy YAML gives model: table, min_focus_m and points: paste them over '
+             'those keys in\narm_config/config/lens.yaml, rebuild arm_config and restart the '
+             'main app.')
 
 HELP = ('1. Pick a joint and power it.  2. Home: it stops just off its stop or gate, the same '
         'place every time.  3. Jog until the joint is in its RViz start pose.  4. Use this as '
@@ -63,7 +82,17 @@ class HomeOffsetPanel(QWidget):
         self.ho = HomeOffset(self.bench, window.calibrate_panel.cal)
         self._shown = None
 
-        page = QVBoxLayout(self)
+        # In a scroll area: with Focus's calibration box the page can be taller than the
+        # window, and then it scrolls instead of squeezing the boxes into each other.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        page = QVBoxLayout(content)
         help_label = QLabel(HELP)
         help_label.setWordWrap(True)
         help_label.setStyleSheet('color: gray')
@@ -152,7 +181,7 @@ class HomeOffsetPanel(QWidget):
         middle.addLayout(left)
 
         # Right: the readout and the YAML.
-        right = QGroupBox('Offset')
+        right = QWidget()
         grid = QGridLayout(right)
         self.position = _mono(QLabel('-'))
         self.live = _mono(QLabel('-'))
@@ -189,7 +218,10 @@ class HomeOffsetPanel(QWidget):
         grid.addLayout(row, 4, 0, 1, 3)
         grid.addWidget(restart, 5, 0, 1, 3)
         grid.setRowStretch(3, 1)
-        middle.addWidget(right, 1)
+        # Offset, and for FOCUS the Focus calibration (added below), side by side as tabs.
+        self.right_tabs = QTabWidget()
+        self.right_tabs.addTab(right, 'Offset')
+        middle.addWidget(self.right_tabs, 1)
 
         # Bottom, gate joints only: every endstop pin over time (polarity, trips).
         self.trace = EndstopTrace(self.bench)
@@ -207,8 +239,265 @@ class HomeOffsetPanel(QWidget):
         self.stops_plot = EndstopPlot(self.bench.arm_config.joints)
         box_layout.addWidget(self.stops_plot)
         page.addWidget(self.stops_box)
+        self.right_tabs.addTab(self._build_focus_box(), 'Focus calibration')
 
         self._joint_changed()
+
+    def _build_focus_box(self):
+        """FOCUS only: record the ring angle at known distances (focus_cal.py)."""
+        folder = os.path.dirname(os.path.abspath(self.bench.results_path))
+        self.focus_path = os.path.join(folder, FOCUS_FILE)
+        # Logged once the window is built (its console comes after this tab).
+        notes = []
+        try:
+            self.focus_cal = FocusCalibration.load(self.focus_path)
+            loaded = os.path.exists(self.focus_path)
+        except ValueError as e:
+            notes.append(f'Focus calibration: {e}; starting a new one')
+            self.focus_cal = FocusCalibration()
+            loaded = False
+
+        self.focus_box = QWidget()
+        outer = QVBoxLayout(self.focus_box)
+        help_label = QLabel(FOCUS_HELP + '  (more: hover)')
+        help_label.setWordWrap(True)
+        help_label.setStyleSheet('color: gray')
+        help_label.setToolTip(FOCUS_TIP)
+        outer.addWidget(help_label)
+        row = QHBoxLayout()
+        outer.addLayout(row, 1)
+        left = QVBoxLayout()
+
+        self.focus_table = QTableWidget(0, 4)
+        self.focus_table.setHorizontalHeaderLabels(['Distance', 'Angle', 'Readings', 'Spread'])
+        self.focus_table.horizontalHeaderItem(1).setToolTip('Mean of the readings, deg from '
+                                                            'the infinity stop')
+        self.focus_table.verticalHeader().setVisible(False)
+        self.focus_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.focus_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.focus_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.focus_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.focus_table.setMinimumHeight(185)    # the five default distances and a header
+        self.focus_table.itemSelectionChanged.connect(self._focus_plot_update)
+        left.addWidget(self.focus_table, 1)
+
+        buttons = QHBoxLayout()
+        self.focus_record = QPushButton('Record')
+        self.focus_record.setToolTip('Keep the ring angle now for the picked distance')
+        self.focus_record.clicked.connect(self._focus_record)
+        self.focus_undo = QPushButton('Undo last')
+        self.focus_undo.clicked.connect(lambda: self._focus_edit(self.focus_cal.undo))
+        self.focus_clear = QPushButton('Clear')
+        self.focus_clear.setToolTip('Drop every reading of the picked distance')
+        self.focus_clear.clicked.connect(lambda: self._focus_edit(self.focus_cal.clear))
+        self.focus_remove = QPushButton('Remove')
+        self.focus_remove.setToolTip('Remove the picked distance (and its readings)')
+        self.focus_remove.clicked.connect(
+            lambda: self._focus_edit(self.focus_cal.remove_distance))
+        for button in (self.focus_record, self.focus_undo, self.focus_clear,
+                       self.focus_remove):
+            buttons.addWidget(button)
+        left.addLayout(buttons)
+
+        add = QHBoxLayout()
+        self.focus_new = QDoubleSpinBox()
+        self.focus_new.setRange(1.0, 10000.0)
+        self.focus_new.setDecimals(1)
+        self.focus_new.setValue(70.0)
+        self.focus_new.setSuffix(' cm')
+        add_button = QPushButton('Add distance')
+        add_button.clicked.connect(self._focus_add)
+        self.focus_copy = QPushButton('Copy YAML')
+        self.focus_copy.setToolTip('Copy the lens.yaml lines (model: table, min_focus_m, '
+                                   'points): paste them over those keys yourself')
+        self.focus_copy.clicked.connect(self._focus_copy)
+        add.addWidget(self.focus_new)
+        add.addWidget(add_button)
+        add.addStretch()
+        add.addWidget(self.focus_copy)
+        left.addLayout(add)
+
+        self.focus_now = _mono(QLabel('-'))
+        self.focus_check = QLabel('')
+        self.focus_check.setWordWrap(True)
+        notes.append(f'Focus calibration: readings {"loaded from" if loaded else "go to"} '
+                     f'{self.focus_path} (saved after every change)')
+        QTimer.singleShot(0, lambda: [self.window._log(n) for n in notes])
+        row.addLayout(left, 2)
+
+        right = QVBoxLayout()
+        self.focus_plot = FocusPlot()
+        right.addWidget(self.focus_plot, 1)
+        right.addWidget(self._build_focus_jog())
+        right.addWidget(self.focus_now)
+        right.addWidget(self.focus_check)
+        row.addLayout(right, 3)
+        self._focus_refresh()
+        if self.focus_table.rowCount():
+            self.focus_table.selectRow(0)
+        return self.focus_box
+
+    def _build_focus_jog(self):
+        """Jog like the Speed / accel test page: a step, and the speed and acceleration to
+        move it at (defaults: the bench's, a quarter of arm.yaml's limits)."""
+        box = QGroupBox('Jog')
+        grid = QGridLayout(box)
+        self.focus_minus = QPushButton('−')
+        self.focus_plus = QPushButton('+')
+        for button in (self.focus_minus, self.focus_plus):
+            button.setFixedWidth(44)
+        self.focus_minus.setToolTip('Toward the infinity stop')
+        self.focus_plus.setToolTip('Toward close focus (finish on this one)')
+        self.focus_minus.clicked.connect(lambda: self._focus_jog(-1))
+        self.focus_plus.clicked.connect(lambda: self._focus_jog(+1))
+        self.focus_step = QComboBox()
+        for value in FOCUS_STEPS:
+            self.focus_step.addItem(f'{value:g} deg', value)
+        self.focus_step.setCurrentIndex(2)
+        self.focus_speed = QDoubleSpinBox()
+        self.focus_accel = QDoubleSpinBox()
+        for spin, suffix in ((self.focus_speed, ' deg/s'), (self.focus_accel, ' deg/s²')):
+            spin.setDecimals(1)
+            spin.setRange(0.1, 1e6)
+            spin.setSuffix(suffix)
+            spin.setMinimumWidth(135)
+        i = next((k for k, j in enumerate(self.bench.arm_config.joints) if j.kind == 'focus'),
+                 None)
+        if i is not None:
+            speed, accel = self.bench.jog_defaults(i)
+            j = self.bench.arm_config.joints[i]
+            self.focus_speed.setMaximum(abs(steps_to_display(j, MAX_TEST_RATE)))
+            self.focus_speed.setValue(abs(speed))
+            self.focus_accel.setValue(abs(accel))
+        grid.addWidget(self.focus_minus, 0, 0)
+        grid.addWidget(self.focus_step, 0, 1)
+        grid.addWidget(self.focus_plus, 0, 2)
+        grid.addWidget(QLabel('Speed'), 0, 3)
+        grid.addWidget(self.focus_speed, 0, 4)
+        grid.addWidget(QLabel('Accel'), 0, 5)
+        grid.addWidget(self.focus_accel, 0, 6)
+        grid.setColumnStretch(1, 1)
+        return box
+
+    # ----- focus calibration ---------------------------------------------------------
+
+    def _focus_jog(self, direction):
+        """Move Focus by the step at the speed and acceleration set here."""
+        self._report(self.bench.jog(self.joint_index,
+                                    direction * self.focus_step.currentData(),
+                                    self.focus_speed.value(), self.focus_accel.value()))
+
+    def _focus_picked(self):
+        """The picked distance, cm, or None."""
+        rows = self.focus_table.selectionModel().selectedRows()
+        if not rows:
+            return None
+        item = self.focus_table.item(rows[0].row(), 0)
+        return None if item is None else item.data(Qt.UserRole)
+
+    def _focus_angle(self):
+        """The ring angle now, deg, or None (Focus not homed here)."""
+        i = self.joint_index
+        if self._joint().kind != 'focus':
+            return None
+        reading = self.ho.reading(i)
+        return None if reading is None else math.degrees(reading)
+
+    def _focus_save(self):
+        try:
+            self.focus_cal.save(self.focus_path)
+        except OSError as e:
+            self.window._log(f'Focus calibration: could not save {self.focus_path}: {e}')
+
+    def _focus_record(self):
+        d = self._focus_picked()
+        angle = self._focus_angle()
+        if d is None or angle is None:
+            return
+        self.focus_cal.record(d, angle)
+        self._focus_save()
+        n = len(self.focus_cal.readings[d])
+        self.window._log(f'Focus calibration: {d:g} cm -> {angle:.2f} deg (reading {n})')
+        self._focus_refresh(keep=d)
+
+    def _focus_edit(self, action):
+        d = self._focus_picked()
+        if d is None:
+            return
+        action(d)
+        self._focus_save()
+        self._focus_refresh(keep=d)
+
+    def _focus_add(self):
+        d = self.focus_cal.add_distance(self.focus_new.value())
+        self._focus_save()
+        self._focus_refresh(keep=d)
+
+    def _focus_copy(self):
+        QApplication.clipboard().setText(self.focus_cal.snippet())
+        self.window._log('Focus calibration: lens.yaml points copied')
+
+    def _focus_refresh(self, keep=None):
+        """Redraw the table (picking `keep`, else the same row), the check and the plot."""
+        cal = self.focus_cal
+        if keep is None:
+            keep = self._focus_picked()
+        table = self.focus_table
+        table.blockSignals(True)
+        table.setRowCount(len(cal.distances))
+        pick = None
+        for r, d in enumerate(cal.distances):
+            mean, spread = cal.mean(d), cal.spread(d)
+            cells = (f'{d:g} cm', '-' if mean is None else f'{mean:.2f}°',
+                     str(len(cal.readings[d])), '-' if spread is None else f'{spread:.2f}°')
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setData(Qt.UserRole, d)
+                table.setItem(r, c, item)
+            if keep is not None and abs(d - keep) < 1e-9:
+                pick = r
+        table.blockSignals(False)
+        if pick is not None:
+            table.selectRow(pick)
+        elif table.rowCount():
+            table.selectRow(min(table.currentRow(), table.rowCount() - 1)
+                            if table.currentRow() >= 0 else 0)
+        problems = cal.problems() if cal.points() else []
+        self.focus_copy.setEnabled(bool(cal.points()) and not problems)
+        if not cal.points():
+            self.focus_check.setText('')
+        elif problems:
+            self.focus_check.setText('<span style="color:#c00">' + '<br>'.join(problems)
+                                     + '</span>')
+        else:
+            self.focus_check.setText('<span style="color:green">These points make a valid '
+                                     'lens table</span>')
+        self._focus_plot_update()
+
+    def _focus_plot_update(self):
+        self.focus_plot.set_data(self.focus_cal, self._focus_picked(), self._focus_angle())
+
+    def _focus_tick(self, on_and_homed):
+        angle = self._focus_angle()
+        d = self._focus_picked()
+        if angle is None:
+            self.focus_now.setText('Ring now: - (Home Focus first)')
+        else:
+            text = f'Ring now: {angle:.2f} deg'
+            curve = self.focus_cal.curve(d) if d is not None else None
+            if curve is not None and self.focus_cal.points():
+                text += f'   (table at {d:g} cm: {curve:.2f} deg)'
+            self.focus_now.setText(text)
+        has = d is not None
+        for button in (self.focus_minus, self.focus_plus):
+            button.setEnabled(on_and_homed)
+        self.focus_record.setEnabled(on_and_homed and has and angle is not None)
+        readings = has and bool(self.focus_cal.readings.get(d))
+        self.focus_undo.setEnabled(readings)
+        self.focus_clear.setEnabled(readings)
+        self.focus_remove.setEnabled(has)
+        if self.focus_plot.now != angle:
+            self._focus_plot_update()
 
     # ----- helpers -------------------------------------------------------------------
 
@@ -235,9 +524,12 @@ class HomeOffsetPanel(QWidget):
         j = self._joint()
         linear = j.unit == 'm'
         self.jog_step.clear()
-        for value in (LINEAR_STEPS if linear else ROTARY_STEPS):
+        focus = j.kind == 'focus'
+        for value in (LINEAR_STEPS if linear else FOCUS_STEPS if focus else ROTARY_STEPS):
             self.jog_step.addItem(f'{value:g} {"mm" if linear else "deg"}', value)
-        self.jog_step.setCurrentIndex(1)
+        self.jog_step.setCurrentIndex(2 if focus else 1)
+        self.right_tabs.setTabVisible(1, focus)
+        self.right_tabs.setCurrentIndex(1 if focus else 0)
         self.note.setText(NOTES.get(j.name, ''))
         self.double_button.setVisible(j.name in DOUBLE_HOME)
         self.stops_box.setVisible(j.homing is not None and j.homing.method == 'gate')
@@ -347,6 +639,8 @@ class HomeOffsetPanel(QWidget):
                             f'travel      {_show(j, bounds.travel)}')
         for widget in (self.minus, self.plus, self.go_origin_button):
             widget.setEnabled(on and homed)
+        if j.kind == 'focus':
+            self._focus_tick(on and homed)
         self.use_button.setEnabled(idle and homed)
 
         if self.ho.busy:
