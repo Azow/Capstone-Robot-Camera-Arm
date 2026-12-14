@@ -267,7 +267,12 @@ def test_r_and_focus_home_then_far_stop(cal_bench):
         r = calibrate.compute(j, cal, b.arm_config.lens)
         far = sim.far_stops[i] / j.steps_per_unit
         if name == 'R':
-            assert r.values[('max',)] == pytest.approx(far - 0.005, abs=1e-3)
+            # The drive into the far stop ends on the backstop, which the pretend driver
+            # raises on a random reading once pushed (as a real one lags): the count runs on
+            # a few full steps past the stop (true_off). Compare in the count's frame.
+            counted = (sim.far_stops[i] - sim.true_off[i]) / j.steps_per_unit
+            assert counted - far < 0.004                     # the run-on: a few mm at most
+            assert r.values[('max',)] == pytest.approx(counted - 0.005, abs=1e-4)
             assert r.values[('min',)] == pytest.approx(0.005)
         else:
             # The pretend StallGuard reading sags before each stop, so the stalls come a

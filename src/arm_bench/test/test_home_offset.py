@@ -211,6 +211,8 @@ def test_turn_scan_of_yaw_gives_steps_per_unit(bench, monkeypatch, turns, home_f
     real_move_legs = b.move_legs
     monkeypatch.setattr(b, 'move_legs', lambda *a: moves.append(a[1]) or real_move_legs(*a))
     assert not ho.measure_turns(_index(b, 'PITCH'))[0]     # THETA and YAW only
+    # A refusal stays in ho.message (the panel redraws its status from it every tick).
+    assert ho.failed and 'THETA, YAW only' in ho.message
     assert ho.measure_turns(i, turns)[0]
     end = time.monotonic() + 120
     while ho.busy and time.monotonic() < end:

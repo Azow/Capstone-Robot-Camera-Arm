@@ -179,6 +179,9 @@ class HomeOffset:
         self.turn_scans.pop(joint_index, None)
         ok, message = scan.start()
         if not ok:
+            # Keep it in self.message: the panel's tick() redraws its status from that, so
+            # a message only returned would flash and vanish.
+            self._say(f'Turn scan: {message}', failed=True)
             return False, message
         self.turn = scan
         self._say(scan.message)
