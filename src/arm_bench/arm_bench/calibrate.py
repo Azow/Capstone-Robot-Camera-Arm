@@ -8,7 +8,7 @@ Origin first, then range, for every joint. The origin is the pose the arm starts
       the gate trips again, then a turn back (unwinds the cables), twice: steps per trip = one
       turn (steps_per_unit). Jog to
       the origin, Set origin here: gate_at. No limits.
-  PITCH (stall into its camera-back stop; or an optical gate): Home, jog to level, Mark
+  PITCH (stall forward into its camera-down stop; or an optical gate): Home, jog to level, Mark
       level (0): the origin, stop_at (gate_at). Jog to straight down, Mark the second angle
       (-90 deg, editable): steps_per_unit. A stall also gives the limit on the stop's side
       (stop_limit); the other limit stays as arm.yaml has it.

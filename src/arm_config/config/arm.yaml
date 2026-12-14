@@ -92,7 +92,7 @@
 #
 # TEMPORARY: THETA, YAW and PITCH are continuous for testing.
 # THETA and YAW home to optical gates (D-40): their gate_at values are placeholders until the
-# calibration tool measures them. PITCH homes by stall into its camera-back stop.
+# calibration tool measures them. PITCH homes forward (camera down) by stall into its stop.
 
 full_steps_per_rev: 200
 lens: lens.yaml                  # same directory
@@ -279,24 +279,24 @@ joints:
     transmission: {motor_teeth: 16, joint_teeth: 120}
     drivers:
       - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1500, invert_dir: false}
-    # Pitch homes CAMERA BACK into its hard stop by stall detection (D-36, like FOCUS):
-    # direction +1 (+ tilts the camera up), so it rolls up past straight up until the camera
-    # points back and stalls, then does 3 slow touches. The slot needs Driver2's DIAG jumper
+    # Pitch homes FORWARD into its hard stop by stall detection (D-36, like FOCUS):
+    # direction -1 (+ tilts the camera up), so it rolls the camera down past straight down
+    # until it stalls on the stop, then does 3 slow touches. The slot needs Driver2's DIAG jumper
     # FITTED (it is the TMC2209's stall backstop on STOP_2) and the old optical gate unplugged
     # from DIAG2. stop_at is a PLACEHOLDER: measure it (Calibrate box: home, jog level, Mark
-    # level; or the Home & offset tab), and keep max between the homing end (stop_at - backoff)
-    # and stop_at; the calibration gives both. The rest are starting GUESSES to tune in the
+    # level; or the Home & offset tab), and keep min between stop_at and the homing end
+    # (stop_at + backoff); the calibration gives both. The rest are starting GUESSES to tune in the
     # Homing tab. The camera's weight loads the motor differently as it tilts: if the long
     # first search stalls early (a false stall), raise drop.
     homing:
-      direction: 1
+      direction: -1
       fast_speed: 0.4            # rad/s
       speed: 0.2                 # ~0.36 motor rev/s: StallGuard4 (StealthChop) copes
       accel: 4.0
-      search: 4.0                # from camera down, over the top to pointing back, and a margin
-      stop_at: 1.62              # PLACEHOLDER until measured (just past straight up)
-      backoff: 0.05              # homing ends at stop_at - 0.05 = max
-      clearance: 0.15            # it may start against the stop: first tilt 0.15 rad down
+      search: 4.0                # from camera up/back, forward past straight down, and a margin
+      stop_at: -1.62             # PLACEHOLDER until measured (just past straight down)
+      backoff: 0.05              # homing ends at stop_at + 0.05 = min
+      clearance: 0.15            # it may start against the stop: first tilt 0.15 rad up
       touches: 3
       retouch: 0.15
       max_spread: 0.015          # 0.86 deg, about 3.5 full steps

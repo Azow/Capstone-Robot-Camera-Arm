@@ -100,8 +100,8 @@ Driver2 = STOP_2).
      `confirm`, or slow `speed`);
    - `low_baseline`: raise `sgt` (TMC5160);
    - `diag_high` (Focus, Pitch): DIAG jumper missing, or SGTHRS so high DIAG is already set.
-   - Pitch (camera-back, D-41 reopened): the camera's weight changes the load as it tilts
-     over the top, so watch the long first search for an early (false) stall; raise `drop`
+   - Pitch (forward, D-41 reopened): the camera's weight changes the load as it tilts
+     down, so watch the long first search for an early (false) stall; raise `drop`
      if it stops short.
 4. The tab suggests `drop`, `max_spread` and (Focus) `sgt`; try them from the boxes, then
    copy what works into arm.yaml by hand. Repeat from a few starting points: `pos=` should
@@ -115,8 +115,9 @@ the free-running level (e.g. Z going down vs up).
 Each joint has a slotted optical gate (HESAI A110, 5 V) and a small tab on the moving part.
 Homing finds where the tab trips the gate: that position is the joint's `gate_at` in
 arm.yaml. Theta and Yaw home **clockwise seen from the top** (`direction: -1`). Pitch used
-to home camera-down to a gate on DIAG2; it now homes **camera back** into its hard stop by
-stall (D-41, reopened 2026-12-14), so unplug its gate. Gates are read only while homing.
+to home camera-down to a gate on DIAG2; it now homes **forward** (camera down, past
+straight down) into its hard stop by stall (D-41, reopened 2026-12-14), so unplug its
+gate. Gates are read only while homing.
 
 **Wiring.** Plug each gate into its joint's first slot's DIAG connector. The connectors are
 3-pin, **5V / GND / signal**: match the gate's V / G / S (check the labels: a reversed plug

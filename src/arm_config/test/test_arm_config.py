@@ -78,7 +78,7 @@ def test_driver_table_order():
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
                         '- HOMECFG YAW -1 705 3527 28215 46555 0 141 2116 353',
                         '- HOMEGATE YAW 1 3 21',
-                        '- HOMECFG PITCH 1 764 1528 15279 15279 6188 191 573 573',
+                        '- HOMECFG PITCH -1 764 1528 15279 15279 -6188 191 573 573',
                         '- HOMESG PITCH 30 1200 40 2 2 8 3 57',
                         '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
                         '- HOMESG FOCUS 30 180 40 2 2 8 3 28']
@@ -296,22 +296,22 @@ def test_bad_gate_homing_is_refused(raw, change, message):
         _parse(raw)
 
 
-def test_pitch_homes_camera_back_by_stall():
-    # Pitch tilts camera-BACK (+1) into its hard stop on its one TMC2209 (StallGuard4), then
-    # 3 touches; homing ends on the max limit.
+def test_pitch_homes_forward_by_stall():
+    # Pitch tilts FORWARD (-1, camera down) into its hard stop on its one TMC2209
+    # (StallGuard4), then 3 touches; homing ends on the min limit.
     pitch = load(CONFIG).joint('PITCH')
     h = pitch.homing
-    assert h.method == 'stall' and h.direction == 1 and h.touches == 3
+    assert h.method == 'stall' and h.direction == -1 and h.touches == 3
     assert pitch.homegate_args() is None
     assert [c for c, _ in pitch.homing_requests()] == ['HOMECFG', 'HOMESG']
-    assert h.end == pytest.approx(pitch.limit_max)
+    assert h.end == pytest.approx(pitch.limit_min)
     assert h.retouch >= pitch.blind_distance(h.speed)
     assert h.clearance >= pitch.blind_distance(h.fast_speed)
 
 
-def test_pitch_stall_stop_must_be_past_max(raw):
-    raw['joints']['PITCH']['homing']['stop_at'] = 1.5
-    with pytest.raises(ConfigError, match='PITCH: homing: the max limit is past the hard stop'):
+def test_pitch_stall_stop_must_be_past_min(raw):
+    raw['joints']['PITCH']['homing']['stop_at'] = -1.5
+    with pytest.raises(ConfigError, match='PITCH: homing: the min limit is past the hard stop'):
         _parse(raw)
 
 

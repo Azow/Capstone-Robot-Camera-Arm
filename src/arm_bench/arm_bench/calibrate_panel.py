@@ -18,7 +18,7 @@ STEPS = {
     'turn': ('1. Home to the gate.  2. Measure 2 full turns (clockwise until the gate trips '
              'again, then a turn back counterclockwise to unwind the cables; twice).  3. Jog to the origin (the RViz start pose), Set '
              'origin here.  No limits for this joint.'),
-    'marks': ('1. Home (Pitch: tilts back into its stop by stall).  2. Jog to level, Mark '
+    'marks': ('1. Home (Pitch: tilts forward into its stop by stall).  2. Jog to level, Mark '
               'level (0): the origin.  3. Jog to straight down, Mark the second angle.  A stall '
               'also gives the limit on the stop\'s side; the other stays as arm.yaml has it.'),
     'jog': ('1. Drive down into the base.  2. Jog up to the origin (belt just tight, arm just '

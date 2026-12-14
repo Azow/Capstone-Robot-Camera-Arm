@@ -30,8 +30,8 @@ HELP = ('1. Pick a joint and power it.  2. Home: it stops just off its stop or g
 NOTES = {
     'THETA': 'Homes clockwise (from the top) to its gate.',
     'YAW': 'Homes clockwise (from the top) to its gate.',
-    'PITCH': 'Homes camera-BACK (tilts up and over) into its stop by stall, then 3 touches. '
-             'The offset also moves max (where homing ends).',
+    'PITCH': 'Homes FORWARD (camera tilts down, past straight down) into its stop by stall, '
+             'then 3 touches. The offset also moves min (where homing ends).',
     'Z': 'Homes UP into its top stop: then jog DOWN to the origin.',
     'R': 'Homes in, to fully retracted. The stall is the origin (stop_at 0): set an offset '
          'only if the start pose is somewhere else.',
