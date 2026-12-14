@@ -745,6 +745,19 @@ def test_gate_homing_touches_three_times_and_ends_clear_of_the_gate(start):
     assert status['state'] == p.IDLE and status['found'] == '0,0,0,1,0,0'
 
 
+@pytest.mark.parametrize('level', [1, 0])
+def test_status_stops_reads_the_pretend_gate(level):
+    # The tab blocks the gate from stop_pos (0) for flag_width in the homing direction (-1).
+    def stops(at):
+        sim.pos[YAW] = float(at)
+        values = p.parse_line(sim.handle('STATUS', 0)[0]).values
+        return [int(v) for v in values['stops'].split(',')]
+    sim = _gate_sim(3000, gate_level=level)
+    assert stops(3000) == [1, 1, 1, 1 - level, 1, 1]      # open: the others pulled up
+    assert stops(-500)[YAW] == level                       # on the tab: blocked
+    assert stops(-5000)[YAW] == 1 - level                  # past it
+
+
 def test_wrong_gate_polarity_fails_as_gate_never_cleared():
     sim = _gate_sim(3000, gate_level=0)      # the gate reads 0 blocked; HOMEGATE says 1
     event = _events(_home_yaw(sim), p.EVENT_FAULT)[-1].values

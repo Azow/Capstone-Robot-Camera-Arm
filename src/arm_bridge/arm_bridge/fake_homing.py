@@ -347,6 +347,20 @@ class HomingSim:
                                   hard=int(stalled)))
 
 
+def gate_pin(board, joint):
+    """The pretend gate's pin level on a BoardSim (see GateSim), or 1 (an input with no gate
+    set up reads pulled up). For STATUS's stops= (bench build)."""
+    cfg, gate = board.home_cfg.get(joint), board.home_gate.get(joint)
+    if not cfg or not gate:
+        return 1
+    width = board.gate_width if board.gate_width is not None else max(1, cfg['clearance'] // 2)
+    d = (board.pos[joint] + board.true_off[joint] - cfg['stop']) * cfg['dir']
+    period = board.gate_periods.get(joint)
+    if period:
+        d %= period      # the tab comes round every turn
+    return board.gate_level if 0 <= d < width else 1 - board.gate_level
+
+
 class GateSim(HomingSim):
     """One HOME to an optical gate (D-40) on a BoardSim: the firmware's gate sequence
     (Protocol::pollGate). The pretend gate: a tab blocks it while the joint's true position

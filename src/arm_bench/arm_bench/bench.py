@@ -484,6 +484,12 @@ class Bench:
             tuned = self.tuned_joint(joint_index, overrides)
         except ValueError as e:
             return False, str(e)
+        if tuned.name not in self.bridge.homeable:
+            hello = self.bridge.hello
+            offers = hello.get('homing') or 'no homing'
+            return False, (f'This firmware (fw {hello.get("fw", "?")}, offers {offers}) '
+                           f'can\'t home {tuned.name} ({tuned.homing.method} homing): flash '
+                           'the current firmware/arm_firmware_v3')
         why = self._send_homing(tuned)
         if why:
             return False, why

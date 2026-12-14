@@ -374,7 +374,8 @@ there, flash over SWD with "connect under reset" (or use USB DFU).
 | D-29 | StallGuard as a backup stop during homing | Deferred (later quality-of-life feature) |
 | D-36 | Focus homes by stall detection into the lens's infinity stop (exception to D-20) | Built with D-38's sequence (2026-12-08), untested on the lens |
 | D-38 | Z and R home by StallGuard2 into hard stops: Z up to its top stop, R in to fully retracted; one joint at a time, chosen by hand; stall = a drop from the learned free-running reading; fast search then slow touches | Decided (2026-12-08); built, untested on the arm |
-| D-40 | Theta, Yaw and Pitch home to optical gates with small tabs: Theta and Yaw clockwise seen from the top, Pitch camera down; one joint at a time; one polarity setting for every gate | Decided (2026-12-12); built, untested on the arm |
+| D-40 | Theta, Yaw and Pitch home to optical gates with small tabs: Theta and Yaw clockwise seen from the top, Pitch camera down; one joint at a time; one polarity setting for every gate | Decided (2026-12-12); built; Yaw's gate works on the arm (2026-12-14) |
+| D-41 | Pitch homes by StallGuard4 into a hard stop instead of its gate (it can't turn all the way round) | Rejected (2026-12-14): StallGuard did not work for Pitch on the arm; it stays on its optical gate (D-40) |
 
 **D-20: Switches on every axis.**
 *Status (2026-12-12):* Z and R home by stall instead (D-38), Focus too (D-36); Theta, Yaw
@@ -791,6 +792,9 @@ power**, so a bench test can power only the motor under test:
   switched off lose their position, the others keep it, and arm_bench tracks which.
 - `SEG` answers `DISABLED <joint> is off` if it would move a joint that is switched off.
 - `STATUS` adds `power=<6 comma-separated 0/1>` (1 = all of that joint's drivers on).
+- `STATUS` adds `stops=<6 comma-separated 0/1>` once a driver table is committed: each
+  joint's endstop pin (its first driver's slot), raw, as `ENDSTOPS` prints it but answered
+  in any state (arm_bench's endstop graph; firmware 0.9 after 2026-12-14).
 
 The run build has none of this; the bridge doesn't use it.
 

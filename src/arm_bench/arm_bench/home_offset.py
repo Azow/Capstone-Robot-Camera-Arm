@@ -17,6 +17,12 @@ travel is top - bottom. The joint is left at the bottom: Use this as the origin 
 the stop_at that makes the bottom stall 0 (= the travel). The bottom is a single approach
 (HOME's top is the median of its touches), so it is the rougher of the two.
 
+Turn scan (THETA, YAW: calibrate.FULL_TURN; turn_scan.py): Home, then clockwise through
+the gate 1-3 full turns (edge A to edge A), on past the tab, and back counterclockwise the
+same turns (edge B to edge B), reading the gate from STATUS's stops= (bench build) on the
+way. Gives steps_per_unit (= mean steps per turn / 2 pi). After pasting a new
+steps_per_unit, find gate_at again: it is in rad, so it depends on it.
+
 Nothing here writes arm.yaml: the value comes as YAML to paste. The board only gets a new
 value at connect, so after pasting rebuild arm_config (the installed copy is what loads) and
 restart arm_bench (and the main app), then Home and Go to origin to check that the joint
@@ -28,7 +34,7 @@ from dataclasses import dataclass
 
 from arm_bridge import protocol as p
 
-from arm_bench import calibrate
+from arm_bench import calibrate, turn_scan
 
 DOUBLE_HOME = ('Z',)    # joints with the Double home button (top stop, then bottom stop)
 
@@ -61,6 +67,9 @@ class HomeOffset:
         self.double = None             # joint index while a double home runs
         self.scanning = False          # ...and it is on its way down
         self.bounds = {}               # joint index -> Bounds of its last double home
+        self.turn = None               # the turn_scan.TurnScan in progress
+        self.turn_results = {}         # joint index -> calibrate.Result (steps_per_unit)
+        self.turn_scans = {}           # joint index -> its last turn_scan.TurnResult
 
     def joint(self, joint_index):
         """arm.yaml as written (its homing values are what HOME used)."""
@@ -68,7 +77,7 @@ class HomeOffset:
 
     @property
     def busy(self):
-        return self.run is not None
+        return self.run is not None or self.turn is not None
 
     def _say(self, message, failed=False):
         self.message = message
@@ -151,9 +160,48 @@ class HomeOffset:
 
     def cancel(self):
         """Esc / STOP (the window sends the STOP): the HOME ends with STOPPED, which tick()
-        reports. Nothing queued here to drop."""
-        if self.run is not None:
+        reports. A turn measurement's queued moves are dropped."""
+        if self.turn is not None:
+            self.turn.stop()
+            self._turn_done()
+        elif self.run is not None:
             self._say('Stopping...')
+
+    def measure_turns(self, joint_index, turns=1):
+        """THETA, YAW: the turn scan (turn_scan.py), `turns` per direction, for
+        steps_per_unit. It starts with a HOME of its own."""
+        if self.busy:
+            return False, 'Busy'
+        scan = turn_scan.TurnScan(self.bench, joint_index, turns, known=self._known)
+        self.turn_results.pop(joint_index, None)
+        self.turn_scans.pop(joint_index, None)
+        self.homed.discard(joint_index)
+        ok, message = scan.start()
+        if not ok:
+            return False, message
+        self.turn = scan
+        self._say(scan.message)
+        return True, ''
+
+    def _turn_done(self):
+        """The turn scan ended (done, failed or stopped): keep what it found."""
+        scan, self.turn = self.turn, None
+        i, j, b = scan.i, scan.j, self.bench
+        if scan.result is not None:
+            self.turn_scans[i] = scan.result
+            self.turn_results[i] = turn_scan.to_result(j, scan.result)
+        # The moves keep the count its HOME set: jog and offset can go on.
+        run = scan.run
+        if (run is not None and run.finished and run.result is not None
+                and run.result.name == p.HOMED and b.position_known(i)):
+            self.homed.add(i)
+            self._last_run[i] = run
+        result = self.turn_results.get(i)
+        if scan.failed or result is None or not result.values:
+            self._say(scan.message, failed=True)
+            return
+        self._say(f'{scan.message}: steps_per_unit {result.values[("steps_per_unit",)]:g} '
+                  f'(arm.yaml {j.steps_per_unit:.4f})')
 
     def freeze(self, joint_index):
         """Use this as the origin: keep the offset for where the joint is now."""
@@ -210,6 +258,13 @@ class HomeOffset:
 
     def tick(self):
         b = self.bench
+        if self.turn is not None:
+            self.turn.tick()
+            if self.turn.busy:
+                self.message = self.turn.message
+            else:
+                self._turn_done()
+            return
         # The count changed under us: a FAULT, a power-off, or another tab's HOME or scan of
         # this joint (the bench's latest run is then not the one that homed it here).
         for i in list(self.homed):

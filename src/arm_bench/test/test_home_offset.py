@@ -15,7 +15,8 @@ from arm_bridge.fake_board import BoardSim, pretend_world, serve
 from arm_bridge.planner import load_config
 
 from arm_bench import calibrate
-from arm_bench.bench import Bench
+from arm_bench import turn_scan
+from arm_bench.bench import Bench, steps_to_display
 from arm_bench.home_offset import HomeOffset
 
 CONFIG = Path(__file__).resolve().parents[2] / 'arm_config' / 'config' / 'arm.yaml'
@@ -172,3 +173,34 @@ def test_double_home_finds_both_z_stops(bench):
     assert ho.reading(i) == pytest.approx(bounds.bottom, abs=1e-9)
     assert ho.offset(i) == pytest.approx(bounds.travel)
     assert 'travel' in ho.message
+
+
+@pytest.mark.parametrize('turns', [1, 2])
+def test_turn_scan_of_yaw_gives_steps_per_unit(bench, monkeypatch, turns):
+    b, sim = bench
+    i = _index(b, 'YAW')
+    j = b.arm_config.joints[i]
+    # The fake board moves in real time: scan at 3 rad/s, not the slow homing speed.
+    fast = steps_to_display(j, 3.0 * abs(j.steps_per_unit))
+    monkeypatch.setattr(turn_scan.TurnScan, '_speed', lambda self: (fast, 4 * fast))
+    ho = HomeOffset(b)
+    assert not ho.measure_turns(_index(b, 'PITCH'))[0]     # THETA and YAW only
+    assert ho.measure_turns(i, turns)[0]
+    end = time.monotonic() + 120
+    while ho.busy and time.monotonic() < end:
+        b.poll()
+        ho.tick()
+        time.sleep(0.005)
+    assert not ho.busy and not ho.failed, ho.message
+    scan = ho.turn_scans[i]
+    assert len(scan.forward) == len(scan.backward) == turns
+    # Within the travel between two readings (3 rad/s, a poll every ~5-10 ms).
+    per_turn = sim.gate_periods[i]                          # the pretend gate's true turn
+    assert all(abs(t - per_turn) <= 300 for t in scan.turns), scan.turns
+    spu = ho.turn_results[i].values[('steps_per_unit',)]
+    assert spu == pytest.approx(j.steps_per_unit, rel=5e-3)
+    assert 'steps_per_unit:' in calibrate.snippet(j, ho.turn_results[i])
+    # Its HOME set the count, and the moves kept it: jog and offset go on.
+    assert i in ho.homed and ho.reading(i) is not None
+    # It went out and came back: it ends near where homing left it (before edge A).
+    assert abs(ho.reading(i) - j.homing.end) < 0.5

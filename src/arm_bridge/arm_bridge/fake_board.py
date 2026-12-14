@@ -38,7 +38,7 @@ import tty
 from collections import deque
 
 from arm_bridge import protocol as p
-from arm_bridge.fake_homing import GateSim, HomingSim, new_rng
+from arm_bridge.fake_homing import GateSim, HomingSim, gate_pin, new_rng
 
 FIRMWARE = 'fake-0.9'   # in step with the real sketch's version
 
@@ -431,7 +431,8 @@ class BoardSim:
                 'pos': p.format_positions(round(v) for v in self.pos),
                 'seg': self.segment[0] if self.segment else 0,
                 'found': ','.join(str(int(f)) for f in self.found),
-                'power': ','.join(str(int(on)) for on in self.power)}
+                'power': ','.join(str(int(on)) for on in self.power),
+                'stops': ','.join(str(gate_pin(self, j)) for j in range(len(p.JOINTS)))}
 
     def _cmd_clear(self, args, now, out):
         if self.state == p.FAULT:

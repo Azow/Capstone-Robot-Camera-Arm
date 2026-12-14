@@ -2657,6 +2657,13 @@ void Protocol::cmdStatus(const char* seq, int, char**) {
   for (int j = 0; j < kJointCount; ++j) {  // which joints are powered (switchJoints)
     n += snprintf(extra + n, sizeof(extra) - n, j ? ",%d" : " power=%d", jointPowered(j));
   }
+  if (driversConfigured) {  // each joint's endstop pin, raw (as ENDSTOPS), even while moving
+    for (int j = 0; j < kJointCount; ++j) {
+      uint8_t stop = jointEndstop(static_cast<Joint>(j));
+      n += snprintf(extra + n, sizeof(extra) - n, j ? ",%d" : " stops=%d",
+                    digitalRead(kEndstopPins[stop]));
+    }
+  }
 #endif
   (void)n;
   ok(seq, extra);

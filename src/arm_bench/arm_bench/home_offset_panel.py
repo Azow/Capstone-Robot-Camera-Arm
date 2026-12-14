@@ -5,13 +5,16 @@ logic; calibrate.py the math and the YAML.
 
 import math
 
+from python_qt_binding.QtCore import Qt
 from python_qt_binding.QtGui import QFont
 from python_qt_binding.QtWidgets import (
     QApplication, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QVBoxLayout, QWidget,
+    QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from arm_bench import calibrate
+from arm_bench import calibrate, turn_scan
+from arm_bench.endstop_plot import EndstopPlot
+from arm_bench.endstop_trace import ENDSTOPS_PERIOD_S, SOURCE_STATUS, WINDOW_S, EndstopTrace
 from arm_bench.home_offset import DOUBLE_HOME, HomeOffset
 
 ROTARY_STEPS = (0.1, 1.0, 5.0, 15.0, 45.0)   # deg
@@ -87,6 +90,24 @@ class HomeOffsetPanel(QWidget):
         self.double_button.clicked.connect(self._double_home)
         self.bounds = _mono(QLabel(''))
         self.bounds.setWordWrap(True)
+        self.turns_button = QPushButton('Turn scan')
+        self.turns_button.setToolTip(
+            'Home, then at the slow homing speed: clockwise through the gate the turns below '
+            '(edge A to edge A), on past the tab, then back counterclockwise the same turns '
+            '(edge B to edge B). Needs stops= in STATUS (current bench firmware). Gives '
+            'steps_per_unit. Esc stops.')
+        self.turns_button.clicked.connect(self._turns)
+        self.turns_count = QSpinBox()
+        self.turns_count.setRange(1, turn_scan.MAX_TURNS)
+        self.turns_count.setValue(1)
+        self.turns_count.setSuffix(' turn(s) each way')
+        self.turns_text = QLabel('')
+        self.turns_text.setWordWrap(True)
+        self.turns_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.turns_copy = QPushButton('Copy YAML')
+        self.turns_copy.setToolTip('Copy the steps_per_unit line: paste it over that key in '
+                                   'arm.yaml, then find gate_at again (it is in rad)')
+        self.turns_copy.clicked.connect(self._copy_turns)
         self.note = QLabel('')
         self.note.setWordWrap(True)
         self.note.setStyleSheet('color: gray')
@@ -97,8 +118,12 @@ class HomeOffsetPanel(QWidget):
         grid.addWidget(self.stop_button, 1, 1)
         grid.addWidget(self.double_button, 2, 0, 1, 2)
         grid.addWidget(self.bounds, 3, 0, 1, 2)
-        grid.addWidget(self.note, 4, 0, 1, 2)
-        grid.addWidget(self.status, 5, 0, 1, 2)
+        grid.addWidget(self.turns_button, 4, 0)
+        grid.addWidget(self.turns_count, 4, 1)
+        grid.addWidget(self.turns_text, 5, 0)
+        grid.addWidget(self.turns_copy, 5, 1)
+        grid.addWidget(self.note, 6, 0, 1, 2)
+        grid.addWidget(self.status, 7, 0, 1, 2)
         left.addWidget(box)
 
         jog = QGroupBox('Jog to the origin')
@@ -163,6 +188,23 @@ class HomeOffsetPanel(QWidget):
         grid.setRowStretch(3, 1)
         middle.addWidget(right, 1)
 
+        # Bottom, gate joints only: every endstop pin over time (polarity, trips).
+        self.trace = EndstopTrace(self.bench)
+        self.stops_box = QGroupBox(f'Endstops, last {WINDOW_S:g} s (gate polarity)')
+        box_layout = QVBoxLayout(self.stops_box)
+        row = QHBoxLayout()
+        self.stops_source = QLabel('')
+        self.stops_source.setWordWrap(True)
+        self.stops_source.setStyleSheet('color: gray')
+        clear = QPushButton('Clear')
+        clear.clicked.connect(self.trace.clear)
+        row.addWidget(self.stops_source, 1)
+        row.addWidget(clear)
+        box_layout.addLayout(row)
+        self.stops_plot = EndstopPlot(self.bench.arm_config.joints)
+        box_layout.addWidget(self.stops_plot)
+        page.addWidget(self.stops_box)
+
         self._joint_changed()
 
     # ----- helpers -------------------------------------------------------------------
@@ -195,6 +237,10 @@ class HomeOffsetPanel(QWidget):
         self.jog_step.setCurrentIndex(1)
         self.note.setText(NOTES.get(j.name, ''))
         self.double_button.setVisible(j.name in DOUBLE_HOME)
+        self.stops_box.setVisible(j.homing is not None and j.homing.method == 'gate')
+        turn = calibrate.kind(j) == 'turn'
+        for widget in (self.turns_button, self.turns_count, self.turns_text, self.turns_copy):
+            widget.setVisible(turn)
         self.bounds.setVisible(j.name in DOUBLE_HOME)
         self._shown = None
         if getattr(self.window, 'home_offset_panel', None) is self:   # not while building
@@ -202,6 +248,17 @@ class HomeOffsetPanel(QWidget):
 
     def _home(self):
         self._report(self.ho.home(self.joint_index))
+
+    def _turns(self):
+        self._report(self.ho.measure_turns(self.joint_index, self.turns_count.value()))
+
+    def _turns_snippet(self):
+        result = self.ho.turn_results.get(self.joint_index)
+        return calibrate.snippet(self._joint(), result) if result else ''
+
+    def _copy_turns(self):
+        QApplication.clipboard().setText(self._turns_snippet())
+        self.window._log('Home & offset: steps_per_unit YAML copied')
 
     def _double_home(self):
         self._report(self.ho.double_home(self.joint_index))
@@ -224,11 +281,30 @@ class HomeOffsetPanel(QWidget):
 
     # ----- updates -------------------------------------------------------------------
 
+    def _tick_stops(self, i):
+        if not self.stops_box.isVisible():
+            return
+        self.trace.tick()
+        self.stops_plot.set_data(self.trace.samples, i)
+        if self.trace.source == SOURCE_STATUS:
+            self.stops_source.setText('Live from STATUS (every poll, also while moving and '
+                                      'homing). Shaded = the pin reads blocked by arm.yaml\'s '
+                                      'gate_blocked_reads. Put a card in a gate: its lane '
+                                      'should flip and shade.')
+        elif self.trace.source is None:
+            self.stops_source.setText('Not connected')
+        else:
+            self.stops_source.setText(f'ENDSTOPS every {ENDSTOPS_PERIOD_S:g} s, only while '
+                                      'idle (gaps while moving): flash the current bench '
+                                      'firmware for a live trace (STATUS stops=). Shaded = '
+                                      'blocked by gate_blocked_reads.')
+
     def tick(self):
         self.ho.tick()
         b = self.bench
         i = self.joint_index
         j = self._joint()
+        self._tick_stops(i)
         key = calibrate.offset_key(j)
         homed = i in self.ho.homed
         idle = b.connected and not b.moving and not self.ho.busy \
@@ -237,6 +313,30 @@ class HomeOffsetPanel(QWidget):
         self.joint_box.setEnabled(not self.ho.busy and not b.moving)
         self.home_button.setEnabled(on)
         self.double_button.setEnabled(on)
+        self.turns_button.setEnabled(on)
+        self.turns_count.setEnabled(on)
+        result = self.ho.turn_results.get(i)
+        self.turns_copy.setEnabled(bool(result and result.values))
+        if result is None:
+            self.turns_text.setText('')
+        else:
+            path = ('steps_per_unit',)
+            scan = self.ho.turn_scans.get(i)
+            if path in result.values:
+                spu = result.values[path]
+                change = (abs(spu) / abs(j.steps_per_unit) - 1) * 100
+                text = f'steps_per_unit {spu:g} ({change:+.2f}%)'
+            else:
+                text = '\n'.join(result.warnings)
+            if scan is not None:
+                text += (f'\nCW {", ".join(map(str, scan.forward)) or "-"}, CCW '
+                         f'{", ".join(map(str, scan.backward)) or "-"}')
+                if scan.spread is not None:
+                    text += f'\nspread {scan.spread} steps'
+                if scan.gap is not None:
+                    text += f', A to B {_show(j, scan.gap / abs(j.steps_per_unit))}'
+            if text != self.turns_text.text():
+                self.turns_text.setText(text)
         bounds = self.ho.bounds.get(i)
         self.bounds.setText('' if bounds is None else
                             f'top    {_show(j, bounds.top)}\n'

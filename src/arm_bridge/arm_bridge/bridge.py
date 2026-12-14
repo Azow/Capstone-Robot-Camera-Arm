@@ -71,6 +71,7 @@ class ArmBridge:
         self._jog_need_rest = True         # a new jog waits for an all-zero request first
         self._queue_size = 0               # the board's segment queue, from HELLO
         self.caps = {}                     # the board's caps from HELLO (p.CAPS keys)
+        self.hello = {}                    # HELLO's values as sent (fw, homing, ...)
         self.proto = None                  # the board's protocol version
         self.homeable = []                 # board names of the joints HOME can home (D-38)
         self.sg_events = None              # a list: SG/TOUCH/SCANNED events are appended to it,
@@ -114,6 +115,7 @@ class ArmBridge:
             raise
         self.link = link
         self.homeable = homeable
+        self.hello = dict(hello.values)
         self.log(f'Connected to the board on {self.port} '
                  f'(firmware {hello.values.get("fw", "?")})')
         self.message = 'Connected'
@@ -164,6 +166,7 @@ class ArmBridge:
         self.link = None
         self.board = {}
         self.homeable = []
+        self.hello = {}
         if self.run:
             self.run = None
         self.jog = None

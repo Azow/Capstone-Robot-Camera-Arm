@@ -180,7 +180,9 @@ measures where each gate trips.
 - `1`, the **bench build**: everything plus the bench test commands: `STALLSEEK` (the old focus
   stall test; arm_bench's tab for it was removed 2026-12-12, so nothing runs it now; it can
   drive a motor into a hard stop on purpose), `SGSCAN` (the Homing tab's StallGuard scans) and single-joint power (`ENABLE THETA`, `DISABLE Z YAW`, and `power=` in
-  `STATUS`) so a test powers only the motor under test. The run build leaves them out.
+  `STATUS`) so a test powers only the motor under test, and `stops=` in `STATUS` (each
+  joint's raw endstop level, as `ENDSTOPS` but also while moving: the Home & offset tab's
+  endstop graph). The run build leaves them out.
 - `0`, the **run build**: for running paths on the arm.
 
 `INFO` prints `build=bench` or `build=run`. It is one sketch with a switch, not two copies,
