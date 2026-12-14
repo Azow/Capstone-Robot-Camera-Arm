@@ -91,8 +91,8 @@
 #     No sgt, current_ma, drop, filter, confirm, learn, clearance or stop_at.
 #
 # TEMPORARY: THETA, YAW and PITCH are continuous for testing.
-# THETA, YAW and PITCH home to optical gates (D-40): their gate_at values are placeholders
-# until the calibration tool measures them.
+# THETA and YAW home to optical gates (D-40): their gate_at values are placeholders until the
+# calibration tool measures them. PITCH homes forward (camera down) by stall into its stop.
 
 full_steps_per_rev: 200
 lens: lens.yaml                  # same directory
@@ -283,21 +283,48 @@ joints:
     transmission: {motor_teeth: 16, joint_teeth: 120}
     drivers:
       - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1500, invert_dir: false}
-    # Pitch homes CAMERA DOWN (direction -1: + tilts the camera up) to its optical gate on
-    # DIAG2 (PG10; remove Driver2's DIAG jumper), D-40. Starting GUESSES.
+    # Pitch homes FORWARD into its hard stop by stall detection (D-36, like FOCUS):
+    # direction -1 (+ tilts the camera up), so it rolls the camera down past straight down
+    # until it stalls on the stop, then does 3 slow touches. The slot needs Driver2's DIAG jumper
+    # FITTED (it is the TMC2209's stall backstop on STOP_2) and the old optical gate unplugged
+    # from DIAG2. stop_at is a PLACEHOLDER: measure it (Calibrate box: home, jog level, Mark
+    # level; or the Home & offset tab), and keep min between stop_at and the homing end
+    # (stop_at + backoff); the calibration gives both. The rest are starting GUESSES to tune in the
+    # Homing tab. The camera's weight loads the motor differently as it tilts: if the long
+    # first search stalls early (a false stall), raise drop.
     homing:
-      method: gate
       direction: -1
-      fast_speed: 0.5            # rad/s
-      speed: 0.1
+      fast_speed: 0.4            # rad/s
+      speed: 0.2                 # ~0.36 motor rev/s: StallGuard4 (StealthChop) copes
       accel: 4.0
-      search: 3.5                # about Pitch's whole travel (-1.57..1.57) and a margin
-      gate_at: 0.0               # PLACEHOLDER until the calibration tool measures it
-      flag_width: 0.3            # GUESS: a little more than the tab's angle
-      backoff: 0.02
+      search: 4.0                # from camera up/back, forward past straight down, and a margin
+      stop_at: -1.62             # PLACEHOLDER until measured (just past straight down)
+      backoff: 0.05              # homing ends at stop_at + 0.05 = min
+      clearance: 0.15            # it may start against the stop: first tilt 0.15 rad up
       touches: 3
-      retouch: 0.05
-      max_spread: 0.003          # 0.17 deg
+      retouch: 0.15
+      max_spread: 0.015          # 0.86 deg, about 3.5 full steps
+      learn: 8
+      drop: 0.4
+      filter: 2
+      confirm: 2
+      sgt: 30                    # GUESS, SGTHRS: DIAG at SG <= 60
+      current_ma: 1200           # GUESS: under the 1500 run current, enough to lift the camera
+    # To go back to the optical gate (D-40; camera down, the jumper off Driver2, the gate
+    # plugged into DIAG2), replace the homing: block above with:
+    # homing:
+    #   method: gate
+    #   direction: -1
+    #   fast_speed: 0.5
+    #   speed: 0.1
+    #   accel: 4.0
+    #   search: 3.5
+    #   gate_at: 0.0
+    #   flag_width: 0.3
+    #   backoff: 0.02
+    #   touches: 3
+    #   retouch: 0.05
+    #   max_spread: 0.003
   FOCUS:
     # Lens focus ring, rad; 0 = the infinity stop, + toward close focus (lens.yaml).
     # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A

@@ -17,10 +17,11 @@ travel is top - bottom. The joint is left at the bottom: Use this as the origin 
 the stop_at that makes the bottom stall 0 (= the travel). The bottom is a single approach
 (HOME's top is the median of its touches), so it is the rougher of the two.
 
-Turn scan (THETA, YAW: calibrate.FULL_TURN; turn_scan.py): Home, then clockwise through
-the gate 1-3 full turns (edge A to edge A), on past the tab, and back counterclockwise the
-same turns (edge B to edge B), reading the gate from STATUS's stops= (bench build) on the
-way. Gives steps_per_unit (= mean steps per turn / 2 pi). After pasting a new
+Turn scan (THETA, YAW: calibrate.FULL_TURN; turn_scan.py): a fast clockwise pass finds the
+gate, then 3 measured turns (counterclockwise, clockwise, counterclockwise), each fast round
+the turn and slow for 10 deg either side of the gate, then a fast unwind back to the start,
+reading the gate from STATUS's stops= (bench build) on the way. No HOME: a count from an
+earlier HOME is kept. Gives steps_per_unit (= mean steps per turn / 2 pi). After pasting a new
 steps_per_unit, find gate_at again: it is in rad, so it depends on it.
 
 Nothing here writes arm.yaml: the value comes as YAML to paste. The board only gets a new
@@ -167,15 +168,15 @@ class HomeOffset:
         elif self.run is not None:
             self._say('Stopping...')
 
-    def measure_turns(self, joint_index, turns=1):
-        """THETA, YAW: the turn scan (turn_scan.py), `turns` per direction, for
-        steps_per_unit. It starts with a HOME of its own."""
+    def measure_turns(self, joint_index, turns=turn_scan.SLOW_TURNS):
+        """THETA, YAW: the turn scan (turn_scan.py), `turns` measured turns alternating
+        from counterclockwise, for steps_per_unit. It ends where it started, so an earlier
+        HOME's count stays good."""
         if self.busy:
             return False, 'Busy'
         scan = turn_scan.TurnScan(self.bench, joint_index, turns, known=self._known)
         self.turn_results.pop(joint_index, None)
         self.turn_scans.pop(joint_index, None)
-        self.homed.discard(joint_index)
         ok, message = scan.start()
         if not ok:
             # Keep it in self.message: the panel's tick() redraws its status from that, so

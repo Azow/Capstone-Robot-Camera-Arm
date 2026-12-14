@@ -66,6 +66,20 @@ def test_snippet_and_check():
     assert 'outside the limits' in calibrate.check(str(CONFIG), 'R', rr.values)
 
 
+def test_pitch_offset_moves_min_with_the_stop():
+    # Pitch homes by stall forward (camera down): a stop_at past min-backoff alone would be
+    # refused (homing would end outside the limits), so the offset brings min along.
+    config = load_config(CONFIG)
+    pitch = _joint(config, 'PITCH')
+    assert calibrate.offset_key(pitch) == 'stop_at'
+    r = calibrate.offset_result(pitch, -2.4)
+    assert r.values == {('homing', 'stop_at'): -2.4,
+                        ('min',): pytest.approx(-2.4 + pitch.homing.backoff)}
+    text = calibrate.snippet(pitch, r, when='now')
+    assert '    min: -2.35000' in text and '      stop_at: -2.40000' in text
+    assert calibrate.check(str(CONFIG), 'PITCH', r.values) is None
+
+
 # ----- against the fake board ------------------------------------------------------------
 
 @pytest.fixture
@@ -175,15 +189,27 @@ def test_double_home_finds_both_z_stops(bench):
     assert 'travel' in ho.message
 
 
-@pytest.mark.parametrize('turns', [1, 2])
-def test_turn_scan_of_yaw_gives_steps_per_unit(bench, monkeypatch, turns):
+@pytest.mark.parametrize('turns, home_first', [(3, True), (1, False)])
+def test_turn_scan_of_yaw_gives_steps_per_unit(bench, monkeypatch, turns, home_first):
     b, sim = bench
     i = _index(b, 'YAW')
     j = b.arm_config.joints[i]
-    # The fake board moves in real time: scan at 3 rad/s, not the slow homing speed.
-    fast = steps_to_display(j, 3.0 * abs(j.steps_per_unit))
-    monkeypatch.setattr(turn_scan.TurnScan, '_speed', lambda self: (fast, 4 * fast))
+    # The fake board moves in real time: slow legs at 1.5 rad/s (fast 3), not the homing
+    # speed.
+    slow = steps_to_display(j, 1.5 * abs(j.steps_per_unit))
+    monkeypatch.setattr(turn_scan.TurnScan, '_speed', lambda self: (slow, 4 * slow))
     ho = HomeOffset(b)
+    if home_first:
+        assert ho.home(i)[0]
+        _wait(b, ho)
+        assert i in ho.homed
+    else:
+        sim.pos[i] += 5000                                  # anywhere: no HOME needed
+        b.bridge._read_status()
+    start = b.steps[i]
+    moves = []
+    real_move_legs = b.move_legs
+    monkeypatch.setattr(b, 'move_legs', lambda *a: moves.append(a[1]) or real_move_legs(*a))
     assert not ho.measure_turns(_index(b, 'PITCH'))[0]     # THETA and YAW only
     # A refusal stays in ho.message (the panel redraws its status from it every tick).
     assert ho.failed and 'THETA, YAW only' in ho.message
@@ -195,14 +221,21 @@ def test_turn_scan_of_yaw_gives_steps_per_unit(bench, monkeypatch, turns):
         time.sleep(0.005)
     assert not ho.busy and not ho.failed, ho.message
     scan = ho.turn_scans[i]
-    assert len(scan.forward) == len(scan.backward) == turns
-    # Within the travel between two readings (3 rad/s, a poll every ~5-10 ms).
+    # Counterclockwise, clockwise, counterclockwise...
+    assert (len(scan.forward), len(scan.backward)) == (turns // 2, (turns + 1) // 2)
     per_turn = sim.gate_periods[i]                          # the pretend gate's true turn
     assert all(abs(t - per_turn) <= 300 for t in scan.turns), scan.turns
     spu = ho.turn_results[i].values[('steps_per_unit',)]
     assert spu == pytest.approx(j.steps_per_unit, rel=5e-3)
     assert 'steps_per_unit:' in calibrate.snippet(j, ho.turn_results[i])
-    # Its HOME set the count, and the moves kept it: jog and offset go on.
-    assert i in ho.homed and ho.reading(i) is not None
-    # It went out and came back: it ends near where homing left it (before edge A).
-    assert abs(ho.reading(i) - j.homing.end) < 0.5
+    # The find (one fast leg), a run per turn (fast and slow legs: fast is 2x slow), the
+    # unwind.
+    assert len(moves) == turns + 2
+    speeds = {round(v, 6) for legs in moves[1:-1] for _, v, _ in legs}
+    assert speeds == {round(slow, 6), round(2 * slow, 6)}
+    assert {round(v, 6) for _, v, _ in moves[0] + moves[-1]} == {round(2 * slow, 6)}
+    # It unwound back to the start: an earlier HOME's count is still good.
+    assert b.steps[i] == start
+    assert (i in ho.homed) == home_first
+    if home_first:
+        assert abs(ho.reading(i) - j.homing.end) < 1e-3

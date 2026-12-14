@@ -71,11 +71,19 @@ def test_pitch_two_marks():
     config = load_config(CONFIG)
     pitch = _joint(config, 'PITCH')
     quarter = round(math.pi / 2 * pitch.steps_per_unit)
-    cal = calibrate.JointCal(origin=0, gate=-quarter // 2, second=-quarter)
+    # Pitch homes by stall forward (-, camera down): the stop 100 deg down from level.
+    stop = round(math.radians(-100) * pitch.steps_per_unit)
+    cal = calibrate.JointCal(origin=0, stop=stop, second=-quarter)
     r = calibrate.compute(pitch, cal)
     assert r.values[('steps_per_unit',)] == pytest.approx(pitch.steps_per_unit, rel=1e-3)
-    assert r.values[('homing', 'gate_at')] == pytest.approx(-math.pi / 4, abs=1e-3)
-    assert ('min',) not in r.values and not r.todo
+    assert r.values[('homing', 'stop_at')] == pytest.approx(math.radians(-100), abs=1e-3)
+    assert ('homing', 'gate_at') not in r.values
+    # The limit on the stop's side goes where homing ends (backoff inside the stop), so
+    # arm_config takes it; the other limit stays as arm.yaml has it.
+    end = math.radians(-100) + pitch.homing.backoff
+    assert r.values[('min',)] == pytest.approx(end, abs=1e-3)
+    assert ('max',) not in r.values and not r.todo
+    assert calibrate.check(CONFIG, 'PITCH', r.values) is None
     # A second mark the wrong way round is not used.
     cal.second = quarter
     r = calibrate.compute(pitch, cal)
@@ -206,7 +214,8 @@ def test_pitch_home_and_marks(cal_bench):
     i = _index(b, 'PITCH')
     pitch = b.arm_config.joints[i]
     _run(b, c, c.home(i))
-    assert c.cal(i).gate == 0
+    stop_pos = pitch.to_steps(pitch.homing.stop_at)
+    assert c.cal(i).stop == stop_pos and c.cal(i).gate is None
     _move(b, c, i, 800)
     assert c.set_origin(i)[0]
     quarter = round(math.pi / 2 * pitch.steps_per_unit)
@@ -214,8 +223,9 @@ def test_pitch_home_and_marks(cal_bench):
     assert c.mark_second(i, -math.pi / 2)[0]
     r = calibrate.compute(pitch, c.cal(i))
     assert r.values[('steps_per_unit',)] == pytest.approx(pitch.steps_per_unit, rel=1e-3)
-    assert r.values[('homing', 'gate_at')] == pytest.approx(-800 / pitch.steps_per_unit,
-                                                            abs=1e-4)
+    stop_at = (stop_pos - 800) / pitch.steps_per_unit
+    assert r.values[('homing', 'stop_at')] == pytest.approx(stop_at, abs=1e-4)
+    assert r.values[('min',)] == pytest.approx(stop_at + pitch.homing.backoff, abs=1e-4)
 
 
 def test_z_down_origin_top_and_back(cal_bench):
@@ -275,4 +285,5 @@ def test_r_and_focus_home_then_far_stop(cal_bench):
 
 def test_homing_tab_lists_stall_joints_only(cal_bench):
     b, _, _ = cal_bench
-    assert [b.config.joints[i].name for i in b.homing_joints()] == ['Z', 'R', 'FOCUS']
+    names = [b.config.joints[i].name for i in b.homing_joints()]
+    assert names == ['Z', 'R', 'PITCH', 'FOCUS']

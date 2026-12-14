@@ -30,7 +30,8 @@ HELP = ('1. Pick a joint and power it.  2. Home: it stops just off its stop or g
 NOTES = {
     'THETA': 'Homes clockwise (from the top) to its gate.',
     'YAW': 'Homes clockwise (from the top) to its gate.',
-    'PITCH': 'Homes camera-down to its gate; start it above the gate.',
+    'PITCH': 'Homes FORWARD (camera tilts down, past straight down) into its stop by stall, '
+             'then 3 touches. The offset also moves min (where homing ends).',
     'Z': 'Homes UP into its top stop: then jog DOWN to the origin.',
     'R': 'Homes in, to fully retracted. The stall is the origin (stop_at 0): set an offset '
          'only if the start pose is somewhere else.',
@@ -92,15 +93,16 @@ class HomeOffsetPanel(QWidget):
         self.bounds.setWordWrap(True)
         self.turns_button = QPushButton('Turn scan')
         self.turns_button.setToolTip(
-            'Home, then at the slow homing speed: clockwise through the gate the turns below '
-            '(edge A to edge A), on past the tab, then back counterclockwise the same turns '
-            '(edge B to edge B). Needs stops= in STATUS (current bench firmware). Gives '
-            'steps_per_unit. Esc stops.')
+            'A fast clockwise pass finds the gate, then the turns below alternate '
+            'counterclockwise, clockwise, ...: each fast (2x the homing speed) round the turn '
+            'and at the homing speed for 10 deg either side of the gate (edge to the same edge '
+            'a turn on). Then fast back to the start. Needs stops= in STATUS (current bench '
+            'firmware). Gives steps_per_unit. Esc stops.')
         self.turns_button.clicked.connect(self._turns)
         self.turns_count = QSpinBox()
         self.turns_count.setRange(1, turn_scan.MAX_TURNS)
-        self.turns_count.setValue(1)
-        self.turns_count.setSuffix(' turn(s) each way')
+        self.turns_count.setValue(turn_scan.SLOW_TURNS)
+        self.turns_count.setSuffix(' measured turn(s)')
         self.turns_text = QLabel('')
         self.turns_text.setWordWrap(True)
         self.turns_text.setTextInteractionFlags(Qt.TextSelectableByMouse)

@@ -78,8 +78,8 @@ def test_driver_table_order():
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
                         '- HOMECFG YAW -1 705 3527 28215 46555 0 141 2116 353',
                         '- HOMEGATE YAW 1 3 21',
-                        '- HOMECFG PITCH -1 382 1910 15279 13370 0 76 1146 191',
-                        '- HOMEGATE PITCH 1 3 11',
+                        '- HOMECFG PITCH -1 764 1528 15279 15279 -6188 191 573 573',
+                        '- HOMESG PITCH 30 1200 40 2 2 8 3 57',
                         '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
                         '- HOMESG FOCUS 30 180 40 2 2 8 3 28']
 
@@ -252,10 +252,10 @@ def test_stall_homing_needs_tmc5160s_or_one_tmc2209(raw):
 
 def test_gate_homing_turns_into_homecfg_and_homegate_steps():
     cfg = load(CONFIG)
-    theta, yaw, pitch = cfg.joint('THETA'), cfg.joint('YAW'), cfg.joint('PITCH')
-    for j in (theta, yaw, pitch):
+    theta, yaw = cfg.joint('THETA'), cfg.joint('YAW')
+    for j in (theta, yaw):
         h = j.homing
-        assert h.method == 'gate' and h.direction == -1      # clockwise / camera down
+        assert h.method == 'gate' and h.direction == -1      # clockwise
         assert h.blocked_reads == 1 and j.homesg_args() is None
         assert [c for c, _ in j.homing_requests()] == ['HOMECFG', 'HOMEGATE']
     # Yaw: 7053.7 steps/rad. gate_at -> stop_pos, flag_width -> clearance.
@@ -269,7 +269,7 @@ def test_gate_homing_turns_into_homecfg_and_homegate_steps():
 def test_gate_blocked_reads_is_one_global_setting(raw):
     raw['gate_blocked_reads'] = 0
     cfg = _parse(raw)
-    assert {cfg.joint(n).homegate_args()[1] for n in ('THETA', 'YAW', 'PITCH')} == {0}
+    assert {cfg.joint(n).homegate_args()[1] for n in ('THETA', 'YAW')} == {0}
     del raw['gate_blocked_reads']
     assert _parse(raw).joint('YAW').homing.blocked_reads == 1   # the default
     for bad in (2, 'high', True):
@@ -285,14 +285,33 @@ def test_gate_blocked_reads_is_one_global_setting(raw):
     ({'touches': 6}, 'touches must be'),
     ({'retouch': 0}, 'touches need a retouch'),
     ({'backoff': -0.1}, "can't be negative"),
-    ({'gate_at': 1.6}, 'outside the limits'),
+    ({'gate_at': 3.5}, 'outside the limits'),
     ({'sgt': 30}, r'unknown sgt \(sgt: stall homing only\)'),
     ({'stop_at': 0.0}, 'stall homing only'),
     ({'method': 'switch'}, "method 'switch' is not one of"),
 ])
 def test_bad_gate_homing_is_refused(raw, change, message):
-    raw['joints']['PITCH']['homing'].update(change)
+    raw['joints']['YAW']['homing'].update(change)
     with pytest.raises(ConfigError, match=message):
+        _parse(raw)
+
+
+def test_pitch_homes_forward_by_stall():
+    # Pitch tilts FORWARD (-1, camera down) into its hard stop on its one TMC2209
+    # (StallGuard4), then 3 touches; homing ends on the min limit.
+    pitch = load(CONFIG).joint('PITCH')
+    h = pitch.homing
+    assert h.method == 'stall' and h.direction == -1 and h.touches == 3
+    assert pitch.homegate_args() is None
+    assert [c for c, _ in pitch.homing_requests()] == ['HOMECFG', 'HOMESG']
+    assert h.end == pytest.approx(pitch.limit_min)
+    assert h.retouch >= pitch.blind_distance(h.speed)
+    assert h.clearance >= pitch.blind_distance(h.fast_speed)
+
+
+def test_pitch_stall_stop_must_be_past_min(raw):
+    raw['joints']['PITCH']['homing']['stop_at'] = -1.5
+    with pytest.raises(ConfigError, match='PITCH: homing: the min limit is past the hard stop'):
         _parse(raw)
 
 

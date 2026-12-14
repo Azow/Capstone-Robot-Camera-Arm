@@ -18,9 +18,9 @@ STEPS = {
     'turn': ('1. Home to the gate.  2. Measure 2 full turns (clockwise until the gate trips '
              'again, then a turn back counterclockwise to unwind the cables; twice).  3. Jog to the origin (the RViz start pose), Set '
              'origin here.  No limits for this joint.'),
-    'marks': ('1. Home to the gate (the lowest point).  2. Jog to level, Mark level (0): '
-              'the origin.  3. Jog to straight down, Mark the second angle.  Limits stay as '
-              'arm.yaml has them.'),
+    'marks': ('1. Home (Pitch: tilts forward into its stop by stall).  2. Jog to level, Mark '
+              'level (0): the origin.  3. Jog to straight down, Mark the second angle.  A stall '
+              'also gives the limit on the stop\'s side; the other stays as arm.yaml has it.'),
     'jog': ('1. Drive down into the base.  2. Jog up to the origin (belt just tight, arm just '
             'lifting), Set origin here.  3. Find the top: it homes up, then comes back to the '
             'origin. Jog to adjust and Set origin here again if it is off.  4. Optional: the '
@@ -279,7 +279,9 @@ class CalibratePanel(QGroupBox):
                     + ('' if cal.origin is not None else ' (from 0)'))
         parts = [f'origin {"set" if cal.origin is not None else "-"}']
         k = calibrate.kind(j)
-        if k in ('turn', 'marks'):
+        if k == 'marks' and j.homing.method != 'gate':
+            parts.append(f'stop {at(cal.stop)}')
+        elif k in ('turn', 'marks'):
             parts.append(f'gate {at(cal.gate)}')
         if k in ('jog', 'stall', 'focus'):
             parts.append(f'{"top" if k == "jog" else "stop"} {at(cal.stop)}')
