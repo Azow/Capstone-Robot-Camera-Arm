@@ -160,14 +160,13 @@ joints:
     # RatRig / LDO 57STH86-3004A NEMA 23, 345 oz-in, 3.0 A rated (the 5160's 0.075 ohm sense
     # resistor tops out near 2.4 A RMS). Two motors, one driver each. GT2 belt, 20-tooth
     # pulley is a GUESS.
-    # home 0.0 = the URDF's zero pose (the IK preview's starting pose). Was -0.3, the bottom
-    # of the range (D-27), but -0.3 is not reachable: it puts the camera ~9 cm below the
-    # base. min is still -0.3 until the real lowest Z is measured.
+    # home 0.0 = the URDF's zero pose (the IK preview's starting pose) = Z bottomed out
+    # (measured 2026-12-14 in arm_bench's Home & offset tab). The top stop is 270.1 mm up.
     urdf_name: Z
     kind: prismatic
     continuous: false
-    min: -0.3
-    max: 0.45
+    min: 0.0
+    max: 0.268                 # between homing's end (0.26511) and the stop (0.27011)
     home: 0.0
     max_velocity: 0.45
     max_accel: 0.3
@@ -177,16 +176,15 @@ joints:
       - {name: Z1, slot: 6, type: TMC5160, run_current_ma: 2000, invert_dir: false}
       - {name: Z2, slot: 5, type: TMC5160, run_current_ma: 2000, invert_dir: false}
     # Z homes UP into its top hard stop (D-38): there the stop is firm, and gravity keeps
-    # the belt's slack on the other side. A stall on either Z driver stops it. Every number
-    # is a starting GUESS to tune on the arm; stop_at is the soft max until the real top is
-    # measured.
+    # the belt's slack on the other side. A stall on either Z driver stops it. stop_at is
+    # measured; the rest are starting GUESSES to tune on the arm.
     homing:
       direction: 1
       fast_speed: 0.06           # was 0.1: Z stalled (vibrated in place) at 1600 mA
       speed: 0.04
       accel: 0.3                 # was 0.5, above Z's max_accel
-      search: 0.8                # the whole range (-0.3..0.45) and a little more
-      stop_at: 0.45              # MEASURE
+      search: 0.35               # the whole range (0..0.27) and a little more
+      stop_at: 0.27011           # the stop is 270.1 mm from the origin (Home & offset)
       backoff: 0.005
       touches: 3
       retouch: 0.02

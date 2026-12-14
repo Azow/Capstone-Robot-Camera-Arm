@@ -10,15 +10,38 @@ tab or the Calibrate box), the Calibrate box's Set origin here, Set lower here o
 here re-reference it. A HOME from another tab is noticed (the reading is then dropped); the
 others aren't: Home again here after using them.
 
+Double home (Z only, for testing; bench build, it needs SGSCAN): HOME up into the top stop,
+then drive down (SGSCAN, ends at the stall) into the bottom stop. Both stops are then known
+in the count that HOME set (the top is stop_at), so the bottom reads as a position and the
+travel is top - bottom. The joint is left at the bottom: Use this as the origin there gives
+the stop_at that makes the bottom stall 0 (= the travel). The bottom is a single approach
+(HOME's top is the median of its touches), so it is the rougher of the two.
+
 Nothing here writes arm.yaml: the value comes as YAML to paste. The board only gets a new
 value at connect, so after pasting rebuild arm_config (the installed copy is what loads) and
 restart arm_bench (and the main app), then Home and Go to origin to check that the joint
 lands on the start pose.
 """
 
+import math
+from dataclasses import dataclass
+
 from arm_bridge import protocol as p
 
 from arm_bench import calibrate
+
+DOUBLE_HOME = ('Z',)    # joints with the Double home button (top stop, then bottom stop)
+
+
+@dataclass(frozen=True)
+class Bounds:
+    """A double home's result, joint units in the count HOME set."""
+    top: float             # the top stop (= arm.yaml's stop_at)
+    bottom: float          # the bottom stop
+
+    @property
+    def travel(self):
+        return self.top - self.bottom
 
 
 class HomeOffset:
@@ -35,6 +58,9 @@ class HomeOffset:
         self._last_run = {}            # joint index -> the HOME here that set its count
         self.message = ''
         self.failed = False
+        self.double = None             # joint index while a double home runs
+        self.scanning = False          # ...and it is on its way down
+        self.bounds = {}               # joint index -> Bounds of its last double home
 
     def joint(self, joint_index):
         """arm.yaml as written (its homing values are what HOME used)."""
@@ -67,6 +93,61 @@ class HomeOffset:
         self.run_joint = joint_index
         self._say(f'Homing {j.name}...')
         return True, message
+
+    def double_home(self, joint_index):
+        """Z: HOME up into the top stop, then SGSCAN down into the bottom stop (tick())."""
+        j = self.joint(joint_index)
+        if j.name not in DOUBLE_HOME or j.homing is None or j.homing.method != 'stall':
+            return False, f'Double home is for {", ".join(DOUBLE_HOME)} only'
+        self.bounds.pop(joint_index, None)
+        ok, message = self.home(joint_index)
+        if ok:
+            self.double = joint_index
+            self._say(f'Double home: homing {j.name} up to its top stop...')
+        return ok, message
+
+    def _scan_down(self, joint_index):
+        """The double home's second half: drive away from the homing stop until it stalls."""
+        b = self.bench
+        j = self.joint(joint_index)
+        steps = -calibrate.board_dir(j) * math.ceil(
+            j.homing.search * calibrate.SCAN_FACTOR * abs(j.steps_per_unit))
+        try:
+            b.bridge._read_status()       # the board is IDLE again after HOMED
+        except Exception as e:   # noqa: BLE001 - LinkError, or not connected
+            return False, f'No status: {e}'
+        ok, message = b.sg_scan(joint_index, steps, stop=True)
+        if not ok:
+            return False, message
+        self.run = b.tune_run
+        self.run_joint = joint_index
+        self.scanning = True
+        self._last_run[joint_index] = self.run   # our own run: the count stays ours
+        self._say(f'Double home: {j.name} is at the top; driving down to the bottom stop...')
+        return True, ''
+
+    def _scanned(self, joint_index, run):
+        """The drive down finished: SETPOS the joint where it stopped (a stall makes the board
+        forget it) and keep the bounds."""
+        j = self.joint(joint_index)
+        result = run.result
+        if result is None or result.name != p.SCANNED:
+            self.homed.discard(joint_index)
+            return False, (self.bench.bridge.message or 'The drive down stopped') + \
+                ': Home again'
+        ok, message = self._setpos_here()
+        if not ok:
+            self.homed.discard(joint_index)
+            return False, message
+        if result.values.get('hard') != '1':
+            gone = abs(float(result.values.get('moved', 0))) / abs(j.steps_per_unit)
+            return False, (f'It went {gone * 1000:.0f} mm down without stalling: no bottom '
+                           'stop found (check sgt, or the direction)')
+        bounds = Bounds(top=j.homing.stop_at, bottom=j.to_units(int(float(result.values['pos']))))
+        self.bounds[joint_index] = bounds
+        return True, (f'{j.name}: top stop {bounds.top * 1000:.1f} mm, bottom stop '
+                      f'{bounds.bottom * 1000:.1f} mm, travel {bounds.travel * 1000:.1f} mm. '
+                      'It is at the bottom: Use this as the origin to make that 0.')
 
     def cancel(self):
         """Esc / STOP (the window sends the STOP): the HOME ends with STOPPED, which tick()
@@ -132,6 +213,8 @@ class HomeOffset:
         # The count changed under us: a FAULT, a power-off, or another tab's HOME or scan of
         # this joint (the bench's latest run is then not the one that homed it here).
         for i in list(self.homed):
+            if self.scanning and i == self.run_joint:
+                continue     # the drive down's stall forgets it; _scanned() SETPOSes it
             other = (b.tune_run is not None and b.tune_run.joint == self.joint(i).name
                      and b.tune_run is not self._last_run.get(i))
             if not b.connected or not b.position_known(i) or other:
@@ -149,16 +232,30 @@ class HomeOffset:
         self.run = None
         self.run_joint = None
         j = self.joint(i)
+        if self.scanning:
+            self.double = None
+            self.scanning = False
+            ok, message = self._scanned(i, run)
+            self._say(message, failed=not ok)
+            return
         if run.result is None or run.result.name != p.HOMED:
+            self.double = None
             self._say(b.bridge.message or f'{j.name}: homing failed', failed=True)
             return
         ok, message = self._known(i)
         if not ok:
+            self.double = None
             self._say(message, failed=True)
             return
         self._shift_calibrate_marks(i, run)
         self.homed.add(i)
         self._last_run[i] = run
+        if self.double == i:
+            ok, message = self._scan_down(i)
+            if not ok:
+                self.double = None
+                self._say(f'Double home: {message}', failed=True)
+            return
         # The bridge's text ends with the main app's advice for the other joints; here they
         # were just SETPOS'd where they are.
         text = (b.bridge.message or f'{j.name} homed').split(' The other joints:')[0]
@@ -172,6 +269,11 @@ class HomeOffset:
         b.stale.discard(joint_index)
         if b.homed:
             return True, ''
+        return self._setpos_here()
+
+    def _setpos_here(self):
+        """SETPOS every joint where it is: the board knows them all again."""
+        b = self.bench
         try:
             b.bridge._read_status()
         except Exception as e:   # noqa: BLE001 - LinkError, or not connected

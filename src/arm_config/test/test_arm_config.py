@@ -58,8 +58,8 @@ def test_continuous_joints_get_wide_limits_and_keep_the_yaml_ones():
     assert (theta.limit_min, theta.limit_max) == (-3.14, 3.14)
     z = cfg.joint('Z')
     assert not z.continuous
-    assert (z.min, z.max) == (-0.3, 0.45)
-    assert z.step_limits() == (-24000, 36000)   # home 0.0
+    assert (z.min, z.max) == (0.0, 0.268)
+    assert z.step_limits() == (0, 21440)        # home 0.0
 
 
 def test_driver_table_order():
@@ -72,7 +72,7 @@ def test_driver_table_order():
     assert out[13] == '- LIMITS FOCUS 0 4800 3126'
     assert out[14:] == ['- HOMECFG THETA -1 458 2292 9167 30253 0 92 1375 229',
                         '- HOMEGATE THETA 1 3 14',
-                        '- HOMECFG Z 1 3200 4800 24000 64000 36000 400 0 1600',
+                        '- HOMECFG Z 1 3200 4800 24000 28000 21609 400 0 1600',
                         '- HOMESG Z 0 2000 40 3 2 16 3 40',
                         '- HOMECFG R -1 3200 8000 40000 36000 0 400 2400 1600',
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
@@ -183,7 +183,7 @@ def test_homing_blocks_turn_into_homecfg_and_homesg_steps():
     z, r, focus = cfg.joint('Z'), cfg.joint('R'), cfg.joint('FOCUS')
     assert z.homegate_args() is None                    # stall, not a gate
     # 80000 steps/m: 0.04 m/s = 3200 steps/s, 0.06 m/s = 4800, 0.3 m/s^2 = 24000, 5 mm = 400.
-    assert z.homecfg_args() == ('Z', 1, 3200, 4800, 24000, 64000, z.to_steps(z.homing.stop_at),
+    assert z.homecfg_args() == ('Z', 1, 3200, 4800, 24000, 28000, z.to_steps(z.homing.stop_at),
                                 400, 0, 1600)
     # drop 0.4 = 40 %, max_spread 0.5 mm = 40 steps.
     assert z.homesg_args() == ('Z', z.homing.sgt, z.homing.current_ma, 40, 3, 2, 16, 3, 40)
@@ -205,7 +205,7 @@ def test_blind_distance_grows_with_speed():
     ({'speed': 0}, 'above 0'),
     ({'sgt': 64}, 'sgt 64 is outside'),
     ({'current_ma': 2100}, 'the run current'),
-    ({'stop_at': 0.4}, 'max limit is past the hard stop'),
+    ({'stop_at': 0.26}, 'max limit is past the hard stop'),
     ({'backoff': 0.9}, 'outside the limits'),
     ({'touches': 6}, 'touches must be'),
     ({'retouch': 0}, 'touches need a retouch'),

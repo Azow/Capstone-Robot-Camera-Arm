@@ -197,8 +197,8 @@ def test_stop_clears_the_queue():
 
 def test_plan_moves_to_start_then_follows_path(config):
     times = [0.0, 0.02, 0.04]
-    path = [[0.1, 0.4, 0.3, 0.0, 0.0, 0.0], [0.11, 0.4, 0.3, 0.0, 0.0, 0.0],
-            [0.12, 0.4, 0.3, 0.0, 0.0, 0.0]]
+    path = [[0.1, 0.2, 0.3, 0.0, 0.0, 0.0], [0.11, 0.2, 0.3, 0.0, 0.0, 0.0],
+            [0.12, 0.2, 0.3, 0.0, 0.0, 0.0]]
     home = [0] * 6
     segments, move, duration = plan_run(config, home, times, path)
     assert duration == pytest.approx(0.04)
@@ -215,14 +215,14 @@ def test_plan_moves_to_start_then_follows_path(config):
 
 def test_plan_refuses_a_path_that_is_too_fast(config):
     times = [0.0, 0.02]
-    path = [[0.0, 0.4, 0.3, 0.0, 0.0, 0.0], [0.2, 0.4, 0.3, 0.0, 0.0, 0.0]]   # Theta at 10 rad/s
+    path = [[0.0, 0.2, 0.3, 0.0, 0.0, 0.0], [0.2, 0.2, 0.3, 0.0, 0.0, 0.0]]   # Theta at 10 rad/s
     with pytest.raises(PlanError, match='Theta needs 10.000 rad/s'):
         plan_run(config, [0] * 6, times, path)
 
 
 def test_plan_keeps_focus_inside_the_lens_stops(config):
     times = [0.0, 0.02]
-    path = [[0.0, 0.4, 0.3, 0.0, 0.0, 0.0], [0.0, 0.4, 0.3, 0.0, 0.0, 6.0]]   # past 300 deg
+    path = [[0.0, 0.2, 0.3, 0.0, 0.0, 0.0], [0.0, 0.2, 0.3, 0.0, 0.0, 6.0]]   # past 300 deg
     with pytest.raises(PlanError, match='Focus = 6.0000 rad is outside'):
         plan_run(config, [0] * 6, times, path)
     path[1][5] = 0.1   # 5 rad/s of focus ring, max 3
@@ -231,9 +231,9 @@ def test_plan_keeps_focus_inside_the_lens_stops(config):
 
 
 def test_plan_splits_long_holds(config):
-    start = config.to_steps([0.0, 0.45, 0.39, 0.0, 0.0, 0.0])
+    start = config.to_steps([0.0, 0.26, 0.39, 0.0, 0.0, 0.0])
     times = [0.0, 2.5]
-    path = [[0.0, 0.45, 0.39, 0.0, 0.0, 0.0]] * 2
+    path = [[0.0, 0.26, 0.39, 0.0, 0.0, 0.0]] * 2
     segments, _, _ = plan_run(config, start, times, path)
     assert all(d <= p.MAX_SEGMENT_US for d, _ in segments)
 
@@ -294,16 +294,16 @@ def test_bridge_homes_and_runs_a_path(config, board):
     assert any(e.name == p.SG for e in bridge.sg_events)
     bridge.sg_events = None
     assert bridge.board['found'] == '1,1,1,0,0,1' and bridge.board['homed'] == '0'
-    assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end)
+    assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end, abs=2e-5)   # a whole step
     assert bridge.positions[2] == pytest.approx(config.joint('R').homing.end)
     assert bridge.assume_homed()[0] and 'kept Theta, Z, R, Focus' in bridge.message
     _poll_until(bridge, lambda: bridge.board.get('homed') == '1')
     assert bridge.board['found'] == '1,1,1,0,0,1'   # they stayed where homing put them
-    assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end)
+    assert bridge.positions[1] == pytest.approx(config.joint('Z').homing.end, abs=2e-5)
 
     # A slow sweep of Theta and Pitch, sampled every 20 ms like camera_path_ik.
     times = [i * 0.02 for i in range(51)]
-    path = [[0.4 * t, -0.3, 0.0, 0.0, -0.5 * t, 1.5 * t] for t in times]
+    path = [[0.4 * t, 0.0, 0.0, 0.0, -0.5 * t, 1.5 * t] for t in times]
     ok, message = bridge.start_run(times, path)
     assert ok, message
     _poll_until(bridge, lambda: bridge.message == 'Path finished')
@@ -320,7 +320,7 @@ def test_bridge_stop_mid_run(config, board):
     bridge.enable(True)
     bridge.assume_homed()
     times = [i * 0.02 for i in range(200)]
-    path = [[0.3 * math.sin(t), -0.3, 0.0, 0.0, 0.0, 0.0] for t in times]
+    path = [[0.3 * math.sin(t), 0.0, 0.0, 0.0, 0.0, 0.0] for t in times]
     assert bridge.start_run(times, path)[0]
     _poll_until(bridge, lambda: bridge.board.get('state') == p.RUNNING)
     assert bridge.stop()[0]
@@ -344,7 +344,7 @@ def test_bridge_jogs_one_joint(config, board):
     assert bridge.positions[3] == pytest.approx(0.5, abs=1 / 509)
     assert [a for i, a in enumerate(after) if i != 3] == [b for i, b in enumerate(before) if i != 3]
 
-    ok, message = bridge.move_joint(1, 0.6)   # Z above its 0.45 m limit
+    ok, message = bridge.move_joint(1, 0.6)   # Z above its 0.268 m limit
     assert not ok and 'outside its limits' in message
     assert not bridge.move_joint(0, 0.1, speed_scale=0)[0]
 

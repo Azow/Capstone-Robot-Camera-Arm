@@ -129,6 +129,8 @@ def test_home_jog_offset_then_rehome_lands_on_the_origin(bench, name, jog):
     # real stop stays where it was relative to the joint.
     new_stop = j.to_steps(offset)
     sim.true_off[i] += new_stop - old_stop
+    if i in sim.far_stops:                             # the far stop is part of that world
+        sim.far_stops[i] += new_stop - old_stop
     ok, message = b.home_trace(i, {'stop_at': offset})
     assert ok, message
     end = time.monotonic() + 60
@@ -141,6 +143,32 @@ def test_home_jog_offset_then_rehome_lands_on_the_origin(bench, name, jog):
     speed, accel = b.jog_defaults(i)
     assert b.move_to(i, b.config.joints[i].to_steps(0.0), speed, accel)[0]
     _wait(b, ho)
-    # 0 is now where the joint was jogged to: the same distance from the stop/gate.
-    assert abs((b.steps[i] + sim.true_off[i] - new_stop) - from_stop) <= 3
+    # 0 is now where the joint was jogged to: the same distance from the stop/gate. A stall
+    # is seen once per full step, so a stall joint lands within one full step of it.
+    tolerance = 3 if j.homing.method == 'gate' else j.microsteps + 3
+    assert abs((b.steps[i] + sim.true_off[i] - new_stop) - from_stop) <= tolerance
     b.reset_homing(i)
+
+
+def test_double_home_finds_both_z_stops(bench):
+    b, sim = bench
+    i = _index(b, 'Z')
+    j = b.arm_config.joints[i]
+    ho = HomeOffset(b)
+    assert not ho.double_home(_index(b, 'R'))[0]          # Z only
+    assert ho.double_home(i)[0]
+    _wait(b, ho)
+    assert not ho.failed, ho.message
+    bounds = ho.bounds[i]
+    assert bounds.top == j.homing.stop_at
+    # The pretend bottom stop (pretend_world): 2% of the range under min, in true steps.
+    bottom = j.to_units(sim.far_stops[i] - sim.true_off[i])
+    full_step = j.microsteps / abs(j.steps_per_unit)
+    assert bounds.bottom == pytest.approx(bottom, abs=2 * full_step)
+    assert bounds.travel == pytest.approx(j.homing.stop_at - bottom, abs=2 * full_step)
+    # Left at the bottom, its count still HOME's: the reading there is the bottom, and Use
+    # this as the origin gives the travel as stop_at.
+    assert i in ho.homed and b.position_known(i)
+    assert ho.reading(i) == pytest.approx(bounds.bottom, abs=1e-9)
+    assert ho.offset(i) == pytest.approx(bounds.travel)
+    assert 'travel' in ho.message

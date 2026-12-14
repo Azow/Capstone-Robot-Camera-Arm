@@ -12,7 +12,7 @@ from python_qt_binding.QtWidgets import (
 )
 
 from arm_bench import calibrate
-from arm_bench.home_offset import HomeOffset
+from arm_bench.home_offset import DOUBLE_HOME, HomeOffset
 
 ROTARY_STEPS = (0.1, 1.0, 5.0, 15.0, 45.0)   # deg
 LINEAR_STEPS = (0.1, 1.0, 5.0, 20.0, 50.0)   # mm
@@ -80,6 +80,13 @@ class HomeOffsetPanel(QWidget):
         self.home_button.clicked.connect(self._home)
         self.stop_button = QPushButton('Stop (Esc)')
         self.stop_button.clicked.connect(window.stop)
+        self.double_button = QPushButton('Double home (top, then bottom)')
+        self.double_button.setToolTip('Testing (bench build): Home up into the top stop, then '
+                                      'drive down until it stalls on the bottom stop, and '
+                                      'show both stops and the travel. Ends at the bottom.')
+        self.double_button.clicked.connect(self._double_home)
+        self.bounds = _mono(QLabel(''))
+        self.bounds.setWordWrap(True)
         self.note = QLabel('')
         self.note.setWordWrap(True)
         self.note.setStyleSheet('color: gray')
@@ -88,8 +95,10 @@ class HomeOffsetPanel(QWidget):
         grid.addWidget(self.joint_box, 0, 0, 1, 2)
         grid.addWidget(self.home_button, 1, 0)
         grid.addWidget(self.stop_button, 1, 1)
-        grid.addWidget(self.note, 2, 0, 1, 2)
-        grid.addWidget(self.status, 3, 0, 1, 2)
+        grid.addWidget(self.double_button, 2, 0, 1, 2)
+        grid.addWidget(self.bounds, 3, 0, 1, 2)
+        grid.addWidget(self.note, 4, 0, 1, 2)
+        grid.addWidget(self.status, 5, 0, 1, 2)
         left.addWidget(box)
 
         jog = QGroupBox('Jog to the origin')
@@ -185,12 +194,17 @@ class HomeOffsetPanel(QWidget):
             self.jog_step.addItem(f'{value:g} {"mm" if linear else "deg"}', value)
         self.jog_step.setCurrentIndex(1)
         self.note.setText(NOTES.get(j.name, ''))
+        self.double_button.setVisible(j.name in DOUBLE_HOME)
+        self.bounds.setVisible(j.name in DOUBLE_HOME)
         self._shown = None
         if getattr(self.window, 'home_offset_panel', None) is self:   # not while building
             self.window._follow_selection()
 
     def _home(self):
         self._report(self.ho.home(self.joint_index))
+
+    def _double_home(self):
+        self._report(self.ho.double_home(self.joint_index))
 
     def _jog(self, direction):
         self._report(self.ho.jog(self.joint_index, direction * self.jog_step.currentData()))
@@ -222,6 +236,12 @@ class HomeOffsetPanel(QWidget):
         on = idle and b.joint_on(i)
         self.joint_box.setEnabled(not self.ho.busy and not b.moving)
         self.home_button.setEnabled(on)
+        self.double_button.setEnabled(on)
+        bounds = self.ho.bounds.get(i)
+        self.bounds.setText('' if bounds is None else
+                            f'top    {_show(j, bounds.top)}\n'
+                            f'bottom {_show(j, bounds.bottom)}\n'
+                            f'travel {_show(j, bounds.travel)}')
         for widget in (self.minus, self.plus, self.go_origin_button):
             widget.setEnabled(on and homed)
         self.use_button.setEnabled(idle and homed)
