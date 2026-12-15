@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "rows": [
+    {"camera": [-0.14, -0.1, 0.22], "focus": [-1.5, -0.1, 0.22], "speed": 0.0},
+    {"camera": [-0.14, 0.1, 0.39], "focus": [-1.5, 0.1, 0.39], "speed": 0.2},
+    {"camera": [-0.14, 0.1, 0.39], "focus": [-1.5, -0.1, 0.22], "speed": 0.2},
+    {"camera": [-0.14, -0.1, 0.22], "focus": [-1.5, -0.1, 0.22], "speed": 0.0}
+  ],
+  "camera_segment_types": ["linear", "linear", "linear"],
+  "focus_segment_types": ["linear", "linear", "linear"],
+  "s_curve": true
+}
