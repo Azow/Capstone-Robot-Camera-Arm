@@ -582,6 +582,26 @@ def test_bridge_jog_waits_for_rest_after_a_stop(config, board):
     assert bridge.jog is not None
 
 
+def test_bridge_jogs_a_joint_back_in_from_outside_its_limits(config, board):
+    # Pitch past its max (a limit tightened in arm.yaml, say): the board's LIMITS would
+    # refuse every segment, and snapping it in would be TOO_FAST. The bridge stretches
+    # Pitch's LIMITS for the jog and puts them back after.
+    bridge = _jogging_bridge(config, board)
+    pitch = config.joint('PITCH')
+    steps = p.parse_positions(bridge.board['pos'])
+    steps[4] = pitch.to_steps(pitch.max + 0.2)
+    assert bridge.link.check('SETPOS', *steps)
+    bridge._read_status()
+    bridge.set_jog_enabled(True)
+    _poll_for(bridge, 0.05, [0] * 6)
+    _poll_for(bridge, 1.5, [0, 0, 0, 0, -1, 0])   # tilt down, back toward the limits
+    assert bridge.jog is not None and 'refused' not in bridge.message
+    _poll_for(bridge, 1.0, [0] * 6)
+    assert bridge.jog is None and bridge.board['state'] == p.IDLE
+    assert bridge.positions[4] < pitch.max
+    assert not bridge._limits_to_restore           # LIMITS put back after the jog
+
+
 def test_bridge_jog_starts_locked_until_the_stick_is_at_rest(config, board):
     bridge = _jogging_bridge(config, board)
     bridge.set_jog_request([1, 0, 0, 0, 0, 0])
@@ -764,7 +784,7 @@ def test_homegate_is_checked_and_switches_the_method():
     _configured(sim, 'HOMESG YAW 30 180 40 2 2 8 3 28')            # back to stall
     assert sim.home_sg and not sim.home_gate
     hello = p.parse_line(sim.handle('HELLO', 0)[0])
-    assert hello.values['homing'] == 'stall,gate' and hello.values['fw'] == 'fake-0.10'
+    assert hello.values['homing'] == 'stall,gate' and hello.values['fw'] == 'fake-0.11'
     assert not sim.home_gate and not sim.home_sg                    # forgotten at HELLO
 
 
@@ -893,15 +913,19 @@ def test_home_all_runs_the_cycle_in_order(config, tmp_path):
 
     assert bridge.message.startswith('Home all done: homed R, Yaw, Z, Pitch.'), messages
     assert 'Not homed by the cycle: Theta, Focus' in bridge.message
-    # In order: R homed, pulled in to 0 (past its 1 cm min), Yaw, R out to 1 cm, Z, Pitch.
+    # In order: R homed, pulled in to 0 (past its 1 cm min), Yaw homed and turned 20 deg
+    # counterclockwise, Z, Pitch, then R out to 1 cm last.
     steps = [m for m in messages if m.startswith('Home all ')]
     assert [m.split(': ', 1)[1] for m in steps[:-1]] == [
-        'homing R…', 'moving R to 0 mm…', 'homing Yaw…', 'moving R to 10 mm…', 'homing Z…',
-        'homing Pitch…']
+        'homing R…', 'moving R to 0 mm…', 'homing Yaw…', 'turning Yaw by 20 deg…',
+        'homing Z…', 'homing Pitch…', 'moving R to 10 mm…']
     assert min(r_seen) == pytest.approx(0.0, abs=1e-5)       # pulled right in for Yaw
     pos = bridge.positions
-    assert pos[i_r] == pytest.approx(r.min, abs=1e-5)       # back out to 1 cm
-    for name in ('Z', 'YAW', 'PITCH'):
+    assert pos[i_r] == pytest.approx(r.min, abs=1e-5)       # back out to 1 cm, last
+    yaw = config.joint('YAW')
+    assert pos[config.names.index('YAW')] == pytest.approx(
+        yaw.homing.end + math.radians(20), abs=3e-3)          # + = counterclockwise
+    for name in ('Z', 'PITCH'):
         j = config.joint(name)
         assert pos[config.names.index(name)] == pytest.approx(j.homing.end, abs=3e-3), name
     assert bridge.board['homed'] == '1'

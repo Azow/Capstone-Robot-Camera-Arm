@@ -10,7 +10,7 @@ Services (std_srvs): /arm/run, /arm/go_to_start (move to the path's first point 
 (SetBool), and /arm/assume_homed (Trigger: tells the board the joints that have no homing
 are sitting at the home position). /arm/home_joint (HomeJoint) homes one joint by its
 arm.yaml homing (D-38). /arm/home_all (Trigger) runs the full homing cycle, arm.yaml's
-home_sequence (R, R in to 0, Yaw, R out to min, Z, Pitch). /arm/move_joint (MoveJoint) moves one joint, for the manual
+home_sequence (R, R in to 0, Yaw, Yaw turned 20 deg, Z, Pitch, R out to min). /arm/move_joint (MoveJoint) moves one joint, for the manual
 jogging window.
 
 Live jogging (docs/controller_jog_plan.md): /arm/jog_enable (SetBool) switches it on (off at

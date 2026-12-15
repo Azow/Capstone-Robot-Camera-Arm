@@ -357,7 +357,8 @@ there, flash over SWD with "connect under reset" (or use USB DFU).
 > Use the **Octopus V1.1 / Pro V1.0 (F446)** pin map (D-34), not the Pro v1.1 (H723) one:
 > e.g. Driver3's enable pin is PA0 here, and PA2 (the Pro v1.1's Driver3 enable) is the HE0
 > heater output. The firmware drives all heater and fan outputs off at boot as a precaution,
-> then switches FAN0 (PA8, connector J50) on: the electronics' cooling fan, always on.
+> then switches FAN0 (PA8, connector J50) and FAN1 (PE5, connector J51) on: the electronics'
+> cooling fans, always on.
 
 ### Homing and position
 

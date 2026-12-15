@@ -104,19 +104,22 @@ gate_blocked_reads: 1            # CHECK with ENDSTOPS (HESAI A110: usually 1)
 
 # The full homing cycle (Home all in the main app; ArmBridge.home_all in bridge.py), in order:
 #   home <JOINT>                   HOME it by its homing: block
-#   move <JOINT> <value|min|max>   move it there (joint units), only after the cycle homed it.
-#                                  A stall joint may go past its soft limit as far as its
-#                                  homing stop (R in to 0): the board's limit is stretched for
-#                                  the cycle and put back at the end.
+#   move <JOINT> <value|min|max>   move it there (joint units)
+#   turn <JOINT> <degrees>         turn a revolute joint by that much from where it is
+#                                  (+ = the URDF axis: Yaw counterclockwise from the top)
+# A joint moves or turns only after the cycle homed it. A stall joint may go past its soft
+# limit as far as its homing stop (R in to 0): the board's limit is stretched for the cycle
+# and put back at the end; every joint must end inside its limits.
 # Joints not homed here keep the position the board has for them (after a board reset: 0,
 # the rest pose, D-27); the cycle says which. The others don't move while one joint does.
 home_sequence:
   - home R
   - move R 0.0                   # pulled right in: clear for Yaw's turn
   - home YAW
-  - move R min                   # back out to 1 cm
+  - turn YAW 20                  # 20 deg counterclockwise, off the gate, before Z homes
   - home Z
   - home PITCH
+  - move R min                   # back out to 1 cm last (R's limit is 1 cm)
 
 # Live jogging's limits, on the CAMERA rather than the joints (docs/controller_jog_plan.md,
 # "Camera-frame limits"). speed = full stick, accel = how fast that speed is reached or left.
@@ -308,31 +311,31 @@ joints:
       - {name: PITCH, slot: 2, type: TMC2209, run_current_ma: 1500, invert_dir: false}
     # Pitch homes CAMERA BACK into its hard stop by stall detection (D-36, like FOCUS):
     # direction +1 (+ tilts the camera up), so it rolls the camera up past straight up until
-    # it stalls on the stop, then does 3 slow touches (flipped from forward, 2026-12-14). sgt 0:
-    # the learned-baseline drop alone, so Driver2's DIAG jumper doesn't matter; unplug the old
-    # optical gate from DIAG2. stop_at is a PLACEHOLDER: measure it (Calibrate box: home, jog
-    # level, Mark level; or the Home & offset tab), and keep max between the homing end
-    # (stop_at - backoff) and stop_at; the calibration gives both. The rest are starting GUESSES to tune in the
+    # it stalls on the stop. One fast pass, no slow touches (2026-12-14): it presses into the
+    # top until the StallGuard reading is down to 50 (sgt 25: the TMC2209's DIAG trips at
+    # SG <= 2 x sgt). That needs Driver2's DIAG jumper fitted; unplug the old optical gate
+    # from DIAG2. Without the jumper homing fails at once with HOME_FAILED diag_high (or never
+    # sees the stall and fails no_stall at the search limit). The stop holds the camera straight up, so the stop is DEFINED as
+    # +90 deg (2026-12-14; the bench measured 91.81) and homing backs 90 deg down to level.
+    # Keep max between the homing end (stop_at - backoff = 0) and stop_at. The rest are starting GUESSES to tune in the
     # Homing tab. The camera's weight loads the motor differently as it tilts: if the long
     # first search stalls early (a false stall), raise drop.
     homing:
       direction: 1
       fast_speed: 0.4            # rad/s
-      speed: 0.2                 # ~0.36 motor rev/s: StallGuard4 (StealthChop) copes
+      speed: 0.4                 # no touches, so only the 90 deg drive back down to level
       accel: 4.0
       search: 4.0                # from camera down, up past straight up, and a margin
-      stop_at: 1.62              # PLACEHOLDER until measured (just past straight up)
-      backoff: 0.8346            # homing ends at stop_at - backoff = max (0.7854, 45 deg up);
-                                 # re-set it to stop_at - 0.7854 when stop_at is measured
+      stop_at: 1.5708            # the stop IS straight up (90 deg): defined, not measured
+      backoff: 1.5708            # then 90 deg down: homing ends level (0)
       clearance: 0.15            # it may start against the stop: first tilt 0.15 rad down
-      touches: 3
-      retouch: 0.15
-      max_spread: 0.015          # 0.86 deg, about 3.5 full steps
+      touches: 0                 # one fast pass: its stall IS the stop (no slow touches)
       learn: 8
-      drop: 0.4
+      drop: 0                    # off: the absolute threshold (sgt) alone stops it
       filter: 2
-      confirm: 2
-      sgt: 0                     # no DIAG backstop: the learned-baseline drop alone (as FOCUS)
+      confirm: 3                 # and held for 3 averages in a row
+      sgt: 25                    # SGTHRS: the driver's DIAG trips at a reading <= 2 x 25 = 50.
+                                 # Needs Driver2's DIAG jumper fitted (and nothing else on DIAG2)
       current_ma: 1200           # GUESS: under the 1500 run current, enough to lift the camera
     # To go back to the optical gate (D-40; camera down, the jumper off Driver2, the gate
     # plugged into DIAG2), replace the homing: block above with:

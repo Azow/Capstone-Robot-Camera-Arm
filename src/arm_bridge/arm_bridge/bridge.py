@@ -438,8 +438,9 @@ class ArmBridge:
     # ----- the full homing cycle (arm.yaml home_sequence) ---------------------
 
     def home_all(self):
-        """Run arm.yaml's home_sequence: HOME and move the joints in its order (R home, R in
-        to 0, Yaw home, R out to min, Z home, Pitch home). Replies at once; poll() runs it."""
+        """Run arm.yaml's home_sequence: HOME, move and turn the joints in its order (R home,
+        R in to 0, Yaw home, Yaw turned 20 deg, Z home, Pitch home, R out to min). Replies at
+        once; poll() runs it."""
         steps = self.config.home_sequence
         if not steps:
             return False, 'No home_sequence in the config'
@@ -475,6 +476,8 @@ class ArmBridge:
         c = self.cycle
         j = self.config.joint(step.joint)
         what = (f'homing {j.urdf_name}' if step.kind == 'home' else
+                f'turning {j.urdf_name} by {math.degrees(step.value):g} deg'
+                if step.kind == 'turn' else
                 f'moving {j.urdf_name} to {step.value * 1000:g} mm' if j.unit == 'm' else
                 f'moving {j.urdf_name} to {math.degrees(step.value):g} deg')
         return f'Home all {c.k + 1}/{len(c.steps)}: {what}…'
@@ -493,14 +496,14 @@ class ArmBridge:
             c.waiting = 'home'
             self._say(self._cycle_text(step))
             return True, 'OK'
-        ok, message = self._cycle_move(j, step.value)
+        ok, message = self._cycle_move(j, step.value, relative=step.kind == 'turn')
         if not ok:
             return self._cycle_fail(message)
         c.waiting = 'move'
         self._say(self._cycle_text(step))
         return True, 'OK'
 
-    def _cycle_move(self, j, value):
+    def _cycle_move(self, j, value, relative=False):
         """Move one joint to `value`, the others held. Moves need every joint known: the
         ones not homed yet are declared where the board counts them (SETPOS of the same
         steps keeps the homed ones homed). Past a soft limit (toward the homing stop) the
@@ -516,10 +519,16 @@ class ArmBridge:
             if not ok:
                 return False, message
         i = self.config.names.index(j.name)
-        lo, hi = move_range(j)
+        # Plan with the limits stretched to the homing stop for this joint and for every one
+        # the cycle has already stretched (R parked at 0 while Yaw turns).
         relaxed = copy.copy(self.config)
         relaxed.joints = list(self.config.joints)
-        relaxed.joints[i] = replace(j, min=lo, max=hi)
+        for k, jk in enumerate(self.config.joints):
+            if k == i or jk.name in self.cycle.stretched:
+                lo, hi = move_range(jk)
+                relaxed.joints[k] = replace(jk, min=lo, max=hi)
+        if relative:
+            value += self.config.to_units(start)[i]
         if not j.min - 1e-9 <= value <= j.max + 1e-9 and j.name not in self.cycle.stretched:
             slo, shi = relaxed.joints[i].step_limits()
             ok, message = self._command('LIMITS', j.name, slo, shi, j.max_rate())
@@ -595,7 +604,8 @@ class ArmBridge:
 
     def _restore_limits(self):
         """Put stretched LIMITS back (the board takes LIMITS only while not moving)."""
-        if not self._limits_to_restore or not self.link or self.run is not None:
+        if (not self._limits_to_restore or not self.link or self.run is not None
+                or self.jog is not None):
             return
         if self.board.get('state') not in (p.IDLE, p.FAULT):
             return
@@ -798,7 +808,11 @@ class ArmBridge:
             b = self.board
             if b.get('state') != p.IDLE or b.get('enabled') != '1' or b.get('homed') != '1':
                 return
-            self._jogger.start(self.config.to_units(p.parse_positions(b['pos'])))
+            pos = p.parse_positions(b['pos'])
+            self._jogger.start(self.config.to_units(pos))
+            if not self._stretch_for_jog(pos):
+                self._jog_need_rest = True
+                return
             jog = self.jog = Jog(self._jogger)
             self.message = 'Jogging'
         if jog.end_sent:
@@ -828,6 +842,26 @@ class ArmBridge:
         if idle_request and not jog.jogger.moving:
             self.link.check('END')
             jog.end_sent = True
+
+    def _stretch_for_jog(self, pos):
+        """A joint outside its limits (R parked at 0 by a stopped Home all, a limit tightened
+        in arm.yaml): stretch the board's LIMITS to where it is, so the jog can bring it back
+        in (the jogger moves it only inward). Put back once the jog is over."""
+        for i in self._jogger.outside_limits():
+            j = self.config.joints[i]
+            lo, hi = j.step_limits()
+            lo, hi = min(lo, pos[i]), max(hi, pos[i])
+            ok, message = self._command('LIMITS', j.name, lo, hi, j.max_rate())
+            if not ok:
+                self._say(f'Jog: {j.urdf_name} is outside its limits and the board would not '
+                          f'stretch them: {message}')
+                return False
+            self._limits_to_restore.add(j.name)
+            unit = j.unit
+            where = self.config.to_units(pos)[i]
+            self._say(f'{j.urdf_name} is at {where:.4g} {unit}, outside its limits '
+                      f'[{j.min:g}, {j.max:g}]: it can only jog back toward them')
+        return True
 
     def _on_jog_event(self, event):
         jog = self.jog

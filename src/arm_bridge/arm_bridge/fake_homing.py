@@ -288,9 +288,11 @@ class HomingSim:
             self._finish('arrived', out)
 
     def _backoff(self, now, out):
-        if self.cfg['backoff']:
-            self._start('backoff', -self.cfg['dir'], self.cfg['backoff'], True,
-                        self.cfg['rate'], now)
+        """To exactly stop - dir x backoff, like the firmware's kBackoff."""
+        cfg = self.cfg
+        delta = cfg['stop'] - cfg['dir'] * cfg['backoff'] - round(self.board.pos[self.joint])
+        if delta:
+            self._start('backoff', 1 if delta > 0 else -1, abs(delta), True, cfg['rate'], now)
         else:
             self._finish('arrived', out)
 

@@ -1026,7 +1026,7 @@ class PathPanel(QMainWindow):
         if homeable:
             self._home_button.setToolTip(
                 'Home all: the full cycle in arm.yaml\'s home_sequence (R, R in to 0,\n'
-                'Yaw, R out to 1 cm, Z, Pitch). Or home one joint: it drives into its\n'
+                'Yaw, Yaw turned 20 deg, Z, Pitch, R out to 1 cm). Or home one joint: it drives into its\n'
                 'hard stop until the motor stalls (or to its gate), takes that as its\n'
                 'position, and backs off.\n'
                 'The joints with no homing: Arm ▾ → Set home here.')

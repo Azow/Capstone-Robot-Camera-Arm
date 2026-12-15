@@ -227,6 +227,27 @@ def test_joints_never_pass_their_limits(jogger):
     assert jogger.q[FOCUS] == pytest.approx(lim.lower[FOCUS], abs=1e-4)
 
 
+def test_a_joint_outside_its_limits_is_not_snapped_back(jogger):
+    # R parked at 0 (under its 1 cm min, e.g. by a stopped Home all) and Pitch past its max.
+    # Clamping them at the start would jump them back in one 20 ms segment, far over their
+    # max_velocity (the board refuses that as TOO_FAST): they may only move back inward.
+    lim = jogger.lim
+    start = [0.5, 0.1, lim.lower[R] - 0.01, 0.3, lim.upper[PITCH] + 0.2, 1.0]
+    jogger.start(start)
+    assert jogger.outside_limits() == [R, PITCH]
+    qs, qds = run(jogger, [0, 0, 1, 0, 0, 0], 1.0)           # Z only: R and Pitch stay put
+    assert qs[-1][R] == start[R] and qs[-1][PITCH] == start[PITCH]
+    qs, qds = run(jogger, [0, 0, 0, 0, 1, 0], 1.0)           # tilt up: Pitch can't go further
+    assert max(q[PITCH] for q in qs) <= start[PITCH]
+    qs, qds = run(jogger, [0, 0, 0, 0, -1, 0], 3.0)          # tilt down: back in, smoothly
+    for qd in qds:
+        assert abs(qd[PITCH]) <= lim.vmax[PITCH] * 1.0001
+    assert qs[-1][PITCH] < lim.upper[PITCH]
+    run(jogger, [0, 0, 0, 0, 1, 0], 3.0)                     # once in, the limit holds again
+    assert jogger.q[PITCH] == pytest.approx(lim.upper[PITCH], abs=1e-4)
+    assert jogger.outside_limits() == [R]
+
+
 def test_slides_around_the_reach_ring(jogger):
     lim = jogger.lim
     run(jogger, [1, 0, 0, 0, 0, 0], 8.0)                     # out to the ring

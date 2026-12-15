@@ -81,8 +81,8 @@ def test_driver_table_order():
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
                         '- HOMECFG YAW -1 713 3564 28513 47047 0 143 2138 356',
                         '- HOMEGATE YAW 1 3 21',
-                        '- HOMECFG PITCH 1 764 1528 15279 15279 6188 3188 573 573',
-                        '- HOMESG PITCH 0 1200 40 2 2 8 3 57',
+                        '- HOMECFG PITCH 1 1528 1528 15279 15279 6000 6000 573 0',
+                        '- HOMESG PITCH 25 1200 0 2 3 8 0 0',
                         '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
                         '- HOMESG FOCUS 0 1000 40 2 2 8 3 28']
 
@@ -301,14 +301,16 @@ def test_bad_gate_homing_is_refused(raw, change, message):
 
 def test_pitch_homes_camera_back_by_stall():
     # Pitch tilts CAMERA BACK (+1, camera up) into its hard stop on its one TMC2209
-    # (StallGuard4), then 3 touches; homing ends on the max limit.
+    # (StallGuard4) in one fast pass, no touches: that stall is the stop (straight up), and
+    # homing ends level, 90 deg down.
     pitch = load(CONFIG).joint('PITCH')
     h = pitch.homing
-    assert h.method == 'stall' and h.direction == 1 and h.touches == 3
+    assert h.method == 'stall' and h.direction == 1 and h.touches == 0
     assert pitch.homegate_args() is None
     assert [c for c, _ in pitch.homing_requests()] == ['HOMECFG', 'HOMESG']
-    assert h.end == pytest.approx(pitch.limit_max)
-    assert h.retouch >= pitch.blind_distance(h.speed)
+    assert h.stop_at == pytest.approx(math.pi / 2, abs=1e-4)
+    assert h.end == pytest.approx(0.0, abs=1e-4) == pitch.home
+    assert h.sgt == 25 and h.drop == 0         # stops at SG <= 2 x 25 = 50, nothing else
     assert h.clearance >= pitch.blind_distance(h.fast_speed)
 
 
@@ -346,10 +348,13 @@ def test_gate_homing_has_no_stall_checks(raw):
 
 # ----- the full homing cycle (home_sequence) -----------------------------------------------
 
-def test_home_sequence_is_r_yaw_r_z_pitch():
+def test_home_sequence_is_r_yaw_turn_z_pitch_r():
     cfg = load(CONFIG)
     assert [str(s) for s in cfg.home_sequence] == [
-        'home R', 'move R to 0', 'home YAW', 'move R to 0.01', 'home Z', 'home PITCH']
+        'home R', 'move R to 0', 'home YAW', 'turn YAW by 20 deg', 'home Z', 'home PITCH',
+        'move R to 0.01']
+    turn = cfg.home_sequence[3]
+    assert turn.kind == 'turn' and turn.value == pytest.approx(math.radians(20))
     r = cfg.joint('R')
     assert r.min == 0.01 and r.homing.end == pytest.approx(r.min)   # R homes to 1 cm out
     assert arm_config.move_range(r) == (0.0, r.max)       # the cycle may pull R in to its stop
@@ -359,6 +364,12 @@ def test_home_sequence_is_r_yaw_r_z_pitch():
     (['move R 0.05', 'home R'], 'home R earlier in the cycle first'),
     (['home R', 'move R -0.01'], r'-0.01 is outside \[0, 0.195\]'),
     (['home R', 'move R 0.0'], 'R ends at 0, outside its limits'),
+    (['turn YAW 20', 'home YAW'], 'home YAW earlier in the cycle first'),
+    (['home R', 'turn R 20'], 'turn is for revolute joints'),
+    (['home YAW', 'turn YAW left'], "'left' is not a number of degrees"),
+    # Pitch homes level (0); 100 deg up is past its straight-up stop, 60 past its max (45).
+    (['home PITCH', 'turn PITCH 100'], r'is outside \[-1.5708, 1.5708\]'),
+    (['home PITCH', 'turn PITCH 60'], 'PITCH ends at 1.0472'),
     (['home Q'], 'no joint Q'),
     (['spin R'], 'want "home <JOINT>"'),
     (['home R', 'move R far'], "'far' is not a number"),

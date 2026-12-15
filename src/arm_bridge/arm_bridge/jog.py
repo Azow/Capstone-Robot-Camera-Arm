@@ -210,6 +210,10 @@ class Jogger:
         self.lim = limits
         self.dt = dt
         self.q = None                       # joint targets, board order
+        # The limits this jog keeps to: the configured ones, widened to wherever a joint
+        # started outside them, and narrowed back as it moves in (it may only move inward).
+        self.lower = list(limits.lower)
+        self.upper = list(limits.upper)
         self.qd = [0.0] * JOINT_COUNT       # joint velocities of the last step (as moved)
         # The same, as planned at the step's start (what the next step ramps from: near the
         # Theta axis the velocity moved over a step is about half a step's acceleration
@@ -225,13 +229,24 @@ class Jogger:
     def start(self, q):
         """Begin at joint positions q (board order, joint units), standing still."""
         self.q = [float(v) for v in q]
-        for i in range(JOINT_COUNT):        # a board slightly outside the limits: clamp
-            self.q[i] = min(self.lim.upper[i], max(self.lim.lower[i], self.q[i]))
+        # A joint outside its limits is NOT clamped (that would jump it back in one segment,
+        # far past its max_velocity: the board refuses it as TOO_FAST). It may move only back
+        # toward its range, at the usual speeds; the bridge stretches the board's LIMITS.
+        self._track_limits()
         self.qd = [0.0] * JOINT_COUNT
         self.qd_plan = [0.0] * JOINT_COUNT
         self.cam = [0.0] * 6
         self._set_xy(self.q[THETA], self.q[R])
         self.heading = self.g.heading(self.q[THETA], self.q[YAW])
+
+    def _track_limits(self):
+        self.lower = [min(lo, q) for lo, q in zip(self.lim.lower, self.q)]
+        self.upper = [max(hi, q) for hi, q in zip(self.lim.upper, self.q)]
+
+    def outside_limits(self):
+        """Board indexes of the joints currently outside the configured limits."""
+        return [i for i in range(JOINT_COUNT)
+                if not self.lim.lower[i] - 1e-9 <= self.q[i] <= self.lim.upper[i] + 1e-9]
 
     def _set_xy(self, theta, r):
         phi, rho = self.g.phi(theta), self.g.rho(r)
@@ -420,7 +435,7 @@ class Jogger:
     def _brake_range(self, i):
         """(slowest, fastest) velocity for joint i that can still stop inside its limits."""
         a, dt, q = self.lim.accel[i], self.dt, self.q[i]
-        lo, hi = self.lim.lower[i], self.lim.upper[i]
+        lo, hi = self.lower[i], self.upper[i]
         fast = brake_speed(hi - q, a, dt) if math.isfinite(hi) else math.inf
         slow = -brake_speed(q - lo, a, dt) if math.isfinite(lo) else -math.inf
         return slow, fast
@@ -494,7 +509,7 @@ class Jogger:
             # Unwrap: the angle nearest the last one, so Theta keeps turning past +-pi.
             new[THETA] = old[THETA] + g.theta_sign * _wrap(new_phi - g.phi(old[THETA]))
             new[R] = g.r_for(math.hypot(self.x, self.y))
-            clamped = [min(lim.upper[i], max(lim.lower[i], new[i])) for i in (THETA, R)]
+            clamped = [min(self.upper[i], max(self.lower[i], new[i])) for i in (THETA, R)]
             if clamped != [new[THETA], new[R]]:
                 clamped_joints |= {THETA, R}
                 new[THETA], new[R] = clamped
@@ -502,14 +517,14 @@ class Jogger:
         if qd[YAW] or phi_rate:
             self.heading += (phi_rate + g.yaw_sign * qd[YAW]) * dt
             new[YAW] = g.yaw_for(self.heading, new[THETA])
-            clamped = min(lim.upper[YAW], max(lim.lower[YAW], new[YAW]))
+            clamped = min(self.upper[YAW], max(self.lower[YAW], new[YAW]))
             if clamped != new[YAW]:
                 clamped_joints.add(YAW)
                 new[YAW] = clamped
                 self.heading = g.heading(new[THETA], clamped)
         for i in (Z, PITCH, FOCUS):
             free = old[i] + qd[i] * dt
-            new[i] = min(lim.upper[i], max(lim.lower[i], free))
+            new[i] = min(self.upper[i], max(self.lower[i], free))
             if new[i] != free:
                 clamped_joints.add(i)
 
@@ -517,6 +532,7 @@ class Jogger:
         # A joint a limit cut short ramps on from what it really moved.
         self.qd_plan = [self.qd[i] if i in clamped_joints else qd[i] for i in range(JOINT_COUNT)]
         self.q = new
+        self._track_limits()
         # The camera velocity actually moved, for the next step's ramp.
         self.cam = [(self.x - x0) / dt, (self.y - y0) / dt, g.z_sign * self.qd[Z],
                     (self.heading - heading0) / dt, self.qd[PITCH], self.qd[FOCUS]]
