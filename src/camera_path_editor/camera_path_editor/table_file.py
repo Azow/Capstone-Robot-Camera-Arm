@@ -26,7 +26,7 @@ import json
 import math
 
 from camera_path_editor.sampling import (
-    DEFAULT_SPEED, normalize_speeds, SUPPORTED_SEGMENT_TYPES,
+    DEFAULT_SPEED, normalize_pauses, normalize_speeds, SUPPORTED_SEGMENT_TYPES,
 )
 
 FORMAT_VERSION = 2
@@ -36,15 +36,18 @@ class TableFileError(Exception):
     """The file can't be used as a path table. The message says why."""
 
 
-def dumps_table(rows, speeds, camera_segs, focus_segs, s_curve=False):
+def dumps_table(rows, speeds, camera_segs, focus_segs, s_curve=False, pauses=None):
     """Return the file text for a table.
 
     rows: list of [cx, cy, cz, fx, fy, fz]. speeds: one per row, m/s.
+    pauses: one per row, s (only written when > 0).
     """
-    row_lines = [
-        '    ' + json.dumps({'camera': list(r[:3]), 'focus': list(r[3:]), 'speed': v})
-        for r, v in zip(rows, normalize_speeds(speeds))
-    ]
+    row_lines = []
+    for r, v, p in zip(rows, normalize_speeds(speeds), normalize_pauses(pauses, len(rows))):
+        row = {'camera': list(r[:3]), 'focus': list(r[3:]), 'speed': v}
+        if p > 0:
+            row['pause'] = p
+        row_lines.append('    ' + json.dumps(row))
     rows_text = '[\n' + ',\n'.join(row_lines) + '\n  ]' if rows else '[]'
     return (
         '{\n'
@@ -57,10 +60,10 @@ def dumps_table(rows, speeds, camera_segs, focus_segs, s_curve=False):
     )
 
 
-def save_table(path, rows, speeds, camera_segs, focus_segs, s_curve=False):
+def save_table(path, rows, speeds, camera_segs, focus_segs, s_curve=False, pauses=None):
     try:
         with open(path, 'w') as f:
-            f.write(dumps_table(rows, speeds, camera_segs, focus_segs, s_curve))
+            f.write(dumps_table(rows, speeds, camera_segs, focus_segs, s_curve, pauses))
     except OSError as e:
         raise TableFileError(f'Could not write the file: {e.strerror}.') from e
 
@@ -78,7 +81,7 @@ def load_table(path):
 
 
 def parse_table(data):
-    """Check loaded JSON and return (rows, speeds, camera_segs, focus_segs, s_curve, notes).
+    """Check loaded JSON and return (rows, speeds, camera_segs, focus_segs, s_curve, notes, pauses).
 
     Bad rows are an error. Missing, wrong-length, or unknown segment types are
     replaced with 'linear', and missing speeds with DEFAULT_SPEED, and described
@@ -89,6 +92,7 @@ def parse_table(data):
 
     rows = []
     speeds = []
+    pauses = []
     missing_speeds = 0
     for number, row in enumerate(data['rows'], start=1):
         if not isinstance(row, dict):
@@ -102,6 +106,10 @@ def parse_table(data):
         else:
             speeds.append(DEFAULT_SPEED)
             missing_speeds += 1
+        pause = row.get('pause', 0.0)
+        if not _is_number(pause) or pause < 0:
+            raise TableFileError(f'Row {number} "pause" must be a number >= 0.')
+        pauses.append(float(pause))
     speeds = normalize_speeds(speeds)
 
     notes = []
@@ -114,7 +122,7 @@ def parse_table(data):
     s_curve = data.get('s_curve', False)
     if not isinstance(s_curve, bool):
         raise TableFileError('"s_curve" must be true or false.')
-    return rows, speeds, camera_segs, focus_segs, s_curve, notes
+    return rows, speeds, camera_segs, focus_segs, s_curve, notes, pauses
 
 
 def _point(row, key, number):

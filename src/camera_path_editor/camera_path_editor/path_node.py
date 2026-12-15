@@ -83,7 +83,8 @@ class PathNode(Node):
         speeds = [r.speed for r in table.rows]
         path = sample_timed(cameras, focuses, list(table.camera_segment_types),
                             list(table.focus_segment_types), speeds, period,
-                            self._warn_unknown, s_curve=table.s_curve)
+                            self._warn_unknown, s_curve=table.s_curve,
+                            pauses=[r.pause for r in table.rows])
         camera_dense, focus_dense = path.camera, path.focus
 
         array = MarkerArray()

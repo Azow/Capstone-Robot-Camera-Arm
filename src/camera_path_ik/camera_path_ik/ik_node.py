@@ -168,7 +168,8 @@ class IkNode(Node):
         path = sample_timed(cameras, focuses, list(table.camera_segment_types),
                             list(table.focus_segment_types),
                             [r.speed for r in table.rows], period,
-                            s_curve=table.s_curve)
+                            s_curve=table.s_curve,
+                            pauses=[r.pause for r in table.rows])
 
         results = self._solver.solve_path(path.camera, path.focus)
         reached = [r.q for r in results if r.reached]

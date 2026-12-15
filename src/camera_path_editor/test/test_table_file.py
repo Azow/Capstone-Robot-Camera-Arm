@@ -18,11 +18,27 @@ TEST_A_SPEEDS = [0.0, 0.07, 0.0]
 def test_round_trip(tmp_path):
     path = tmp_path / 'table.json'
     save_table(path, TEST_A_ROWS, TEST_A_SPEEDS, ['linear'] * 2, ['linear'] * 2)
-    rows, speeds, camera_segs, focus_segs, s_curve, notes = load_table(path)
+    rows, speeds, camera_segs, focus_segs, s_curve, notes, pauses = load_table(path)
     assert rows == TEST_A_ROWS
     assert speeds == TEST_A_SPEEDS
     assert camera_segs == focus_segs == ['linear', 'linear']
     assert notes == []
+    assert pauses == [0.0, 0.0, 0.0]
+
+
+def test_pauses_round_trip_and_are_only_written_when_set(tmp_path):
+    path = tmp_path / 'table.json'
+    save_table(path, TEST_A_ROWS, TEST_A_SPEEDS, ['linear'] * 2, ['linear'] * 2,
+               pauses=[0.0, 1.5, 0.0])
+    assert load_table(path)[6] == [0.0, 1.5, 0.0]
+    data = json.loads(path.read_text())
+    assert [('pause' in r) for r in data['rows']] == [False, True, False]
+
+
+def test_bad_pause_is_an_error():
+    data = {'rows': [{'camera': [0, 0, 0], 'focus': [1, 0, 0], 'pause': -1}]}
+    with pytest.raises(TableFileError):
+        parse_table(data)
 
 
 def test_file_is_valid_json_with_one_row_per_line():
@@ -36,7 +52,7 @@ def test_file_is_valid_json_with_one_row_per_line():
 def test_empty_table_round_trips(tmp_path):
     path = tmp_path / 'empty.json'
     save_table(path, [], [], [], [])
-    assert load_table(path) == ([], [], [], [], False, [])
+    assert load_table(path) == ([], [], [], [], False, [], [])
 
 
 def test_integers_load_as_floats():
@@ -50,14 +66,14 @@ def test_missing_or_unknown_segment_types_become_linear():
         'rows': [{'camera': [0, 0, 0], 'focus': [1, 1, 1]}] * 3,
         'camera_segment_types': ['linear', 'spline'],
     }
-    _, _, camera_segs, focus_segs, _, notes = parse_table(data)
+    _, _, camera_segs, focus_segs, _, notes, _ = parse_table(data)
     assert camera_segs == focus_segs == ['linear', 'linear']
     assert len(notes) == 3    # two segment notes, one for the missing speeds
 
 
 def test_version_1_files_get_default_speeds():
     data = {'version': 1, 'rows': [{'camera': [0, 0, i], 'focus': [1, 1, 1]} for i in range(4)]}
-    _, speeds, _, _, _, notes = parse_table(data)
+    _, speeds, _, _, _, notes, _ = parse_table(data)
     assert speeds == [0.0, DEFAULT_SPEED, DEFAULT_SPEED, 0.0]
     assert any('speed' in note for note in notes)
 

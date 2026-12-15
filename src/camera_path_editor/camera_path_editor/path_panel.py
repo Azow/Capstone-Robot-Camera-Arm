@@ -56,7 +56,7 @@ from std_srvs.srv import SetBool, Trigger
 from camera_path_editor.controller_tab import ControllerTab
 from camera_path_editor.jog_panel import JogWindow
 from camera_path_editor.sampling import (
-    DEFAULT_SPEED, normalize_speeds, segment_timings, SUPPORTED_SEGMENT_TYPES,
+    DEFAULT_SPEED, normalize_pauses, normalize_speeds, segment_timings, SUPPORTED_SEGMENT_TYPES,
 )
 from camera_path_editor.table_file import load_table, save_table, TableFileError
 
@@ -90,11 +90,14 @@ WINDOW_TITLE = 'Camera Path Editor'
 FILE_FILTER = 'Path tables (*.json);;All files (*)'
 
 HEADERS = ['#', 'Camera X', 'Camera Y', 'Camera Z', 'Focus X', 'Focus Y', 'Focus Z',
-           'Speed m/s', 'Notes']
+           'Speed m/s', 'Pause s', 'Notes']
 CAMERA_COLS = (1, 2, 3)
 FOCUS_COLS = (4, 5, 6)
 SPEED_COL = 7
-IK_COL = 8
+PAUSE_COL = 8
+IK_COL = 9
+PAUSE_STEP = 0.5  # s, for the pause column's -/+ buttons
+EDIT_COLS = CAMERA_COLS + FOCUS_COLS + (SPEED_COL, PAUSE_COL)
 NUMBER_COL_WIDTH = 100
 SEGMENT_COMBO_WIDTH = 120
 # Header colours match the RViz drawing: camera path blue, focus path red.
@@ -204,6 +207,7 @@ class PathPanel(QMainWindow):
         # structural change (add, insert, delete, move).
         self._rows = []           # each: [cx, cy, cz, fx, fy, fz]
         self._speeds = []         # camera speed per row, m/s; first and last are 0
+        self._pauses = []         # seconds to hold at each row; > 0 makes it a stop
         self._camera_segs = []    # len(rows) - 1
         self._focus_segs = []     # len(rows) - 1
         self._timings = []        # SegmentTiming per gap, for the Speed column
@@ -219,14 +223,14 @@ class PathPanel(QMainWindow):
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        for col in CAMERA_COLS + FOCUS_COLS + (SPEED_COL,):
+        for col in EDIT_COLS:
             header.setSectionResizeMode(col, QHeaderView.Interactive)
             header.resizeSection(col, NUMBER_COL_WIDTH)
         # The IK column takes the rest of the width; its messages can be long.
         header.setSectionResizeMode(IK_COL, QHeaderView.Stretch)
         self._table.itemChanged.connect(self._on_item_changed)
         self._step_delegate = StepDelegate(self._on_step, self._table)
-        for col in CAMERA_COLS + FOCUS_COLS + (SPEED_COL,):
+        for col in EDIT_COLS:
             self._table.setItemDelegateForColumn(col, self._step_delegate)
 
         self._style_headers()
@@ -415,7 +419,8 @@ class PathPanel(QMainWindow):
         if index is None:
             self.add_row()
             return
-        self._insert_at(index + 1, list(self._rows[index]), self._speeds[index])
+        self._insert_at(index + 1, list(self._rows[index]), self._speeds[index],
+                        self._pauses[index])
 
     def delete_row(self):
         index = self._selected_index()
@@ -424,6 +429,7 @@ class PathPanel(QMainWindow):
             return
         del self._rows[index]
         del self._speeds[index]
+        del self._pauses[index]
         self._speeds = normalize_speeds(self._speeds)
         if self._camera_segs:
             # Drop the gap below the row, or the one above if it was the last row.
@@ -444,7 +450,7 @@ class PathPanel(QMainWindow):
             return
         self._swap(index, index + 1)
 
-    def _insert_at(self, index, values, speed):
+    def _insert_at(self, index, values, speed, pause=0.0):
         # A row that was an end (speed fixed at 0) and is now in the middle gets the
         # default speed, so adding a row doesn't leave a segment that can't start.
         if self._rows and index == len(self._rows) and self._speeds[-1] == 0.0:
@@ -454,6 +460,7 @@ class PathPanel(QMainWindow):
         self._rows.insert(index, values)
         self._speeds.insert(index, speed)
         self._speeds = normalize_speeds(self._speeds)
+        self._pauses.insert(index, pause)
         if len(self._rows) >= 2:
             # A new row adds one gap; segment types stay tied to their position.
             gap = min(index, len(self._camera_segs))
@@ -466,6 +473,7 @@ class PathPanel(QMainWindow):
         self._rows[a], self._rows[b] = self._rows[b], self._rows[a]
         self._speeds[a], self._speeds[b] = self._speeds[b], self._speeds[a]
         self._speeds = normalize_speeds(self._speeds)
+        self._pauses[a], self._pauses[b] = self._pauses[b], self._pauses[a]
         self._structure_changed(b)
 
     def _structure_changed(self, select_index):
@@ -493,7 +501,7 @@ class PathPanel(QMainWindow):
     def save_to(self, path):
         try:
             save_table(path, self._rows, self._speeds, self._camera_segs, self._focus_segs,
-                       self._s_curve)
+                       self._s_curve, self._pauses)
         except TableFileError as e:
             QMessageBox.warning(self, 'Save failed', str(e))
             return
@@ -503,11 +511,11 @@ class PathPanel(QMainWindow):
 
     def load_from(self, path):
         try:
-            rows, speeds, camera_segs, focus_segs, s_curve, notes = load_table(path)
+            rows, speeds, camera_segs, focus_segs, s_curve, notes, pauses = load_table(path)
         except TableFileError as e:
             QMessageBox.warning(self, 'Load failed', f'{os.path.basename(path)}: {e}')
             return
-        self._rows, self._speeds = rows, speeds
+        self._rows, self._speeds, self._pauses = rows, speeds, pauses
         self._camera_segs, self._focus_segs = camera_segs, focus_segs
         self._s_curve = s_curve
         self._s_curve_box.blockSignals(True)
@@ -552,6 +560,7 @@ class PathPanel(QMainWindow):
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignTop)
                 self._table.setItem(table_row, col, item)
             self._table.setItem(table_row, SPEED_COL, self._speed_item(i))
+            self._table.setItem(table_row, PAUSE_COL, self._pause_item(i))
 
             if i < len(self._rows) - 1:
                 self._add_segment_row(table_row + 1, i)
@@ -569,6 +578,14 @@ class PathPanel(QMainWindow):
                             'ends at rest.')
         return item
 
+    def _pause_item(self, i):
+        item = QTableWidgetItem(_fmt(self._pauses[i]))
+        item.setTextAlignment(Qt.AlignRight | Qt.AlignTop)
+        item.setToolTip('Seconds to wait at this row. Above 0 the arm slows smoothly to '
+                        'rest here, waits, then sets off smoothly (the Speed column is then '
+                        'the top speed of the moves either side).')
+        return item
+
     def _segment_background(self):
         return self._table.palette().color(QPalette.AlternateBase)
 
@@ -580,6 +597,10 @@ class PathPanel(QMainWindow):
         label.setForeground(DURATION_COLOR)
         label.setBackground(self._segment_background())
         self._table.setItem(table_row, 0, label)
+        blank = QTableWidgetItem('')
+        blank.setFlags(Qt.NoItemFlags)
+        blank.setBackground(self._segment_background())
+        self._table.setItem(table_row, PAUSE_COL, blank)
         for column, cols, segs in (
             ('camera', CAMERA_COLS, self._camera_segs),
             ('focus', FOCUS_COLS, self._focus_segs),
@@ -613,11 +634,13 @@ class PathPanel(QMainWindow):
 
     def _on_item_changed(self, item):
         table_row, col = item.row(), item.column()
-        if table_row % 2 or col not in CAMERA_COLS + FOCUS_COLS + (SPEED_COL,):
+        if table_row % 2 or col not in EDIT_COLS:
             return
         index = table_row // 2
         if col == SPEED_COL:
             values, field = self._speeds, index
+        elif col == PAUSE_COL:
+            values, field = self._pauses, index
         else:
             values, field = self._rows[index], col - 1
         old = values[field]
@@ -626,13 +649,14 @@ class PathPanel(QMainWindow):
             value = float(typed)
             if not math.isfinite(value):
                 raise ValueError
-            if col == SPEED_COL and value < 0:
+            if col in (SPEED_COL, PAUSE_COL) and value < 0:
                 raise ValueError
         except ValueError:
             self._table.blockSignals(True)
             item.setText(_fmt(old))
             self._table.blockSignals(False)
-            kind = 'a speed (a number >= 0)' if col == SPEED_COL else 'a number'
+            kind = {SPEED_COL: 'a speed (a number >= 0)',
+                    PAUSE_COL: 'a pause (seconds, >= 0)'}.get(col, 'a number')
             self._show_status(f'"{typed}" is not {kind}, kept {_fmt(old)}.')
             return
 
@@ -647,11 +671,14 @@ class PathPanel(QMainWindow):
         index = table_row // 2
         if col == SPEED_COL:
             values, field = self._speeds, index
+        elif col == PAUSE_COL:
+            values, field = self._pauses, index
         else:
             values, field = self._rows[index], col - 1
+        step = PAUSE_STEP if col == PAUSE_COL else STEP
         # Round off float noise (0.1 + 0.01 = 0.11000000000000001); + 0.0 turns -0 into 0.
-        value = round(values[field] + direction * STEP, 9) + 0.0
-        if col == SPEED_COL:
+        value = round(values[field] + direction * step, 9) + 0.0
+        if col in (SPEED_COL, PAUSE_COL):
             value = max(value, 0.0)
         values[field] = value
         self._table.blockSignals(True)
@@ -676,7 +703,7 @@ class PathPanel(QMainWindow):
         """Put each segment's duration in the Speed column of its segment row."""
         self._timings = segment_timings(
             [r[:3] for r in self._rows], [r[3:] for r in self._rows],
-            self._camera_segs, self._focus_segs, self._speeds)
+            self._camera_segs, self._focus_segs, self._speeds, self._pauses)
         self._table.blockSignals(True)
         for gap, timing in enumerate(self._timings):
             if timing.problem:
@@ -687,8 +714,10 @@ class PathPanel(QMainWindow):
             else:
                 item = QTableWidgetItem(f'{timing.duration:.2f} s')
                 item.setForeground(DURATION_COLOR)
+                rest = (' It starts and ends at rest, peaking at '
+                        f'{timing.peak:.3g} m/s.' if timing.rest else '')
                 item.setToolTip(f'Segment {gap + 1}→{gap + 2} takes '
-                                f'{timing.duration:.3f} s at 1x.')
+                                f'{timing.duration:.3f} s at 1x.{rest}')
             item.setFlags(Qt.ItemIsEnabled)
             item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             item.setBackground(self._segment_background())
@@ -1082,11 +1111,13 @@ class PathPanel(QMainWindow):
 
     def build_message(self):
         msg = PathTable()
-        for (cx, cy, cz, fx, fy, fz), speed in zip(self._rows, self._speeds):
+        pauses = normalize_pauses(self._pauses, len(self._rows))
+        for (cx, cy, cz, fx, fy, fz), speed, pause in zip(self._rows, self._speeds, pauses):
             row = PathRow()
             row.camera.x, row.camera.y, row.camera.z = cx, cy, cz
             row.focus.x, row.focus.y, row.focus.z = fx, fy, fz
             row.speed = float(speed)
+            row.pause = float(pause)
             msg.rows.append(row)
         msg.camera_segment_types = list(self._camera_segs)
         msg.focus_segment_types = list(self._focus_segs)

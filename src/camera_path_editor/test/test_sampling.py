@@ -5,7 +5,7 @@ import pytest
 import random
 
 from camera_path_editor.sampling import (
-    build_segments, normalize_speeds, sample_timed, segment_timings,
+    build_segments, normalize_pauses, normalize_speeds, sample_timed, segment_timings,
 )
 
 TEST_A_CAMERA = [(0.6, -0.4, 0.3), (0.6, 0.0, 0.5), (0.6, 0.4, 0.3)]
@@ -280,3 +280,56 @@ def test_s_curve_peak_acceleration_is_one_and_a_half_times():
     smooth = sample_timed(LINE, LINE_FOCUS, LINEAR3, LINEAR3, LINE_SPEEDS, period=0.002,
                           s_curve=True)
     assert max(_accels(smooth)) == pytest.approx(1.5 * max(_accels(plain)), rel=0.02)
+
+
+# ----- pauses ------------------------------------------------------------------
+
+def test_normalize_pauses_pads_and_clamps():
+    assert normalize_pauses(None, 3) == [0.0, 0.0, 0.0]
+    assert normalize_pauses([1, -2], 3) == [1.0, 0.0, 0.0]
+
+
+def test_pause_holds_the_row_then_moves_on():
+    pauses = [0.0, 1.0, 0.0, 0.0]
+    path = sample_timed(LINE, LINE_FOCUS, LINEAR3, LINEAR3, LINE_SPEEDS, 0.01,
+                        pauses=pauses)
+    plain = sample_timed(LINE, LINE_FOCUS, LINEAR3, LINEAR3, LINE_SPEEDS, 0.01)
+    start = path.row_index[1]
+    held = [i for i, p in enumerate(path.camera) if p == LINE[1]]
+    # Held for the whole second at row 2.
+    assert path.times[held[-1]] - path.times[start] == pytest.approx(0.99, abs=0.011)
+    # Coming to rest at row 2 costs time on top of the pause.
+    assert path.duration > plain.duration + 1.0
+
+
+def test_segments_between_stops_start_and_end_at_rest():
+    # Row 2 paused, so 1->2 and 2->3 are rest-to-rest: the bump, top speed = row speed.
+    camera = [(0.0, 0, 0), (0.2, 0, 0), (0.4, 0, 0)]
+    focus = [(0.0, 1, 0), (0.2, 1, 0), (0.4, 1, 0)]
+    timings = segment_timings(camera, focus, LINEAR2, LINEAR2, [0, 0.1, 0], [0, 1, 0])
+    assert all(t.rest and t.peak == pytest.approx(0.1) for t in timings)
+    assert timings[0].duration == pytest.approx(4.0)   # 2 L / peak
+    path = sample_timed(camera, focus, LINEAR2, LINEAR2, [0, 0.1, 0], 0.01,
+                        pauses=[0, 1, 0])
+    speeds = _speeds_along(path)
+    assert max(speeds) == pytest.approx(0.1, rel=0.01)
+    assert speeds[0] < 0.001                 # sets off gently
+    first = path.row_index[1]
+    assert speeds[first - 1] < 0.001         # arrives gently
+
+
+def test_pan_from_rest_with_a_pause_can_be_timed():
+    # Camera still, aim sweeps: the old rule (speed 0 at a stop) couldn't time this.
+    camera = [(0.0, 0, 0), (0.0, 0, 0), (0.0, 0, 0)]
+    focus = [(1.0, -0.1, 0), (1.0, 0.1, 0), (1.0, -0.1, 0)]
+    timings = segment_timings(camera, focus, LINEAR2, LINEAR2, [0, 0.2, 0], [0, 1, 0])
+    assert all(t.rest and not t.problem for t in timings)
+
+
+def test_sharp_turn_at_speed_is_noted_and_a_pause_clears_it():
+    camera = [(0.0, 0, 0), (0.1, 0, 0), (0.1, 0.1, 0)]
+    focus = [(0.0, 1, 0), (0.1, 1, 0), (0.1, 1.1, 0)]
+    timings = segment_timings(camera, focus, LINEAR2, LINEAR2, [0, 0.1, 0])
+    assert 'turns 90' in timings[0].note
+    timings = segment_timings(camera, focus, LINEAR2, LINEAR2, [0, 0.1, 0], [0, 0.5, 0])
+    assert not timings[0].note
