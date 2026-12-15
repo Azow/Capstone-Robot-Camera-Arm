@@ -4,8 +4,11 @@ The only place that knows how the lens focuses. Everything else asks for
 `angle(distance)` and gets the ring angle the focus motor should turn to, so
 swapping or calibrating the lens means editing config/lens.yaml, not code.
 
-Ring angles are in radians, 0 at the infinity stop (where focus homing will
-stop), growing toward the close-focus stop.
+Ring angles are in radians, the Focus joint's position: 0 is where Focus homes.
+That can be either end of the throw. The ideal model counts from the infinity
+stop (angle grows toward close focus); a table may count either way, e.g. from
+the close-focus stop with the angle growing toward infinity (the arm's
+2026-12-14 calibration), as long as the angle changes one way only.
 
 Two models, chosen by `model:` in the config:
 
@@ -13,8 +16,9 @@ Two models, chosen by `model:` in the config:
   true for a helicoid-focused lens. Needs only the throw and the minimum focus
   distance: angle = throw * min_focus / distance.
 - table: measured (distance, angle) points, interpolated linearly in
-  1/distance. A distance of .inf marks the infinity stop. Use the engraved
-  distance marks first, then real calibration measurements.
+  1/distance. A distance of .inf is the infinity end. Use the engraved
+  distance marks first, then real calibration measurements (arm_bench's
+  Home & offset tab, Focus calibration).
 
 Distances closer than the lens can focus are clamped to the close stop and
 reported by `too_close()`.
@@ -67,8 +71,10 @@ class LensModel:
         angles = [p[1] for p in pairs]
         if any(b <= a for a, b in zip(inverse, inverse[1:])):
             raise LensConfigError('table distances must all be different')
-        if any(b <= a for a, b in zip(angles, angles[1:])):
-            raise LensConfigError('table angles must grow as the distance gets closer')
+        steps = [b - a for a, b in zip(angles, angles[1:])]
+        if not (all(d > 0 for d in steps) or all(d < 0 for d in steps)):
+            raise LensConfigError('table angles must change one way only as the distance '
+                                  'gets closer (all growing, or all shrinking)')
         return cls(name, 1.0 / inverse[-1], sensor_offset, inverse, angles)
 
     @classmethod
@@ -91,7 +97,8 @@ class LensModel:
 
     @property
     def max_angle(self):
-        """Ring angle at the close-focus stop, rad."""
+        """Ring angle at the close-focus end, rad (the largest angle when the table counts
+        from the infinity stop, the smallest when it counts from the close-focus stop)."""
         return self._angles[-1]
 
     def focus_distance(self, camera, target):
@@ -116,7 +123,8 @@ class LensModel:
         return a0 + (a1 - a0) * (x - x0) / (x1 - x0)
 
     def describe(self):
-        return (f'{self.name}: focus throw {math.degrees(self.max_angle):.0f} deg, '
+        span = max(self._angles) - min(self._angles)
+        return (f'{self.name}: focus throw {math.degrees(span):.0f} deg, '
                 f'min focus {self.min_focus:.2f} m, sensor offset {self.sensor_offset:.3f} m')
 
 

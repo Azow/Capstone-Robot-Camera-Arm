@@ -2,7 +2,9 @@
 # Read by ik_node (parameter lens_config); see camera_path_ik/lens.py. FOCUS's limits in
 # arm.yaml (same directory) come from throw_deg.
 #
-# Ring angle 0 is the infinity stop; it grows toward the close-focus stop.
+# Ring angle 0 is where Focus homes. On the arm that is the CLOSE-FOCUS stop: + steps turn
+# the ring toward infinity (2026-12-14 calibration), so the angle grows with the distance.
+# (The ideal model counts the other way, from the infinity stop: use the table here.)
 #
 # PLACEHOLDER: the 7Artisans "Dream" T1.5 cine prime. The SolidWorks assembly uses the 35 mm;
 # check the focal length printed on the barrel. Published specs (300 deg throw for all three):
@@ -11,10 +13,10 @@
 # Check a config by eye:  ros2 run camera_path_ik lens_table <path to this file>
 
 name: 7Artisans Dream 35mm T1.5
-model: ideal          # ideal (two numbers below) or table (measured points below)
+model: table          # ideal (two numbers below) or table (measured points below)
 
-throw_deg: 300.0      # ring travel from the infinity stop to the close stop
-min_focus_m: 0.70
+throw_deg: 300.0      # ring travel stop to stop (4800 steps measured): FOCUS is 0 to this
+min_focus_m: 0.70     # for model: ideal (a table takes it from its nearest point)
 
 # Lens distances are measured from the sensor plane (the circle-with-a-line mark on the
 # camera body). The path's camera point is the URDF camera_optical_frame, which sits a bit in
@@ -22,10 +24,23 @@ min_focus_m: 0.70
 # once measured: positive if the sensor is behind the camera point.
 sensor_offset_m: 0.0
 
-# For model: table. One [distance_m, ring_angle_deg] per point, any order. Use .inf for the
-# infinity stop. Angles in between are interpolated in 1/distance. Start with the engraved
-# distance marks (measure each mark's angle from the infinity stop), then replace them with
-# real calibration measurements.
+# For model: table. One [distance_m, ring_angle_deg] per point, any order; .inf is the
+# infinity end. Interpolated in 1/distance; the angle must change one way only.
+# Measured 2026-12-14 in arm_bench (Home & offset, Focus calibration): Focus set home (0)
+# at the close-focus stop, a target at each distance from the sensor-plane mark, jogged
+# sharp. One reading each. Raw readings: ~/arm_bench/focus_calibration.csv.
 points:
-  - [.inf, 0.0]
-  - [0.70, 300.0]
+  - [.inf, 300.0]       # not measured: fitted through the 4 farthest points, capped at the 300 deg throw
+  - [3, 234.0]
+  - [2, 199.0]
+  - [1.8, 184.0]
+  - [1.6, 173.0]
+  - [1.5, 163.0]
+  - [1.3, 140.0]
+  - [1.2, 123.0]
+  - [1.1, 110.0]
+  - [1, 85.0]
+  - [0.9, 64.0]
+  - [0.8, 30.0]
+  - [0.75, 15.0]
+  - [0.7, 0.0]

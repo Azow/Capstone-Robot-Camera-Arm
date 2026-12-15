@@ -330,18 +330,20 @@ joints:
     #   retouch: 0.05
     #   max_spread: 0.003
   FOCUS:
-    # Lens focus ring, rad; 0 = the infinity stop, + toward close focus (lens.yaml).
+    # Lens focus ring, rad; 0 = where it homes. On the arm + steps turn the ring toward
+    # infinity (2026-12-14 calibration), so homing (direction -1) ends at the close-focus
+    # stop: 0 = close focus, growing toward infinity. lens.yaml's table counts the same way.
     # NEMA 14 on the follow-focus mount (Amazon B0FHHS5T9M): 35x35x28.2 mm, 12 N*cm, 0.6 A
     # rated, 4.5 ohm, 6.5 mH. NOTE: 1000 mA is ABOVE that rating; kept as decided.
     # 0.8 module 60-tooth brass gear on the motor (McMaster 2664N467). Lens gear ~108 teeth is
     # estimated from the CAD; CONFIRMED 2026-12-14: the whole 300 deg throw measured 4800
     # steps stop to stop (= 916.73 steps/rad, what 60:108 gives).
     # The whole 300 deg throw is 1.5 motor turns, and ends in hard stops on the lens.
-    # No optical switch: focus homes into the infinity stop by stall detection (D-36). Its
+    # No optical switch: focus homes into a lens stop by stall detection (D-36). Its
     # slot keeps the DIAG jumper, so STOP_n reads the driver's stall output: moving FOCUS to
     # another slot also means moving that jumper. 2026-12-08: Pitch and Focus swapped to match
     # the real wiring (Focus on Driver1, Pitch on Driver2): the DIAG jumper goes on Driver1.
-    # Flip invert_dir if + steps turn the ring toward infinity instead of close focus.
+    # Flipping invert_dir would swap the ends: lens.yaml's table would then be wrong (redo it).
     urdf_name: Focus
     kind: focus
     continuous: false
@@ -364,7 +366,7 @@ joints:
       speed: 0.52                # 30 deg/s
       accel: 10.0
       search: 6.0                # the whole 300 deg throw, the clearance and a margin
-      stop_at: 0.0               # the infinity stop
+      stop_at: 0.0               # the stop it homes into (on the arm: close focus)
       backoff: 0.03
       clearance: 0.45
       touches: 3

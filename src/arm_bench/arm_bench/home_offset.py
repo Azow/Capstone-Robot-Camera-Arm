@@ -289,6 +289,36 @@ class HomeOffset:
     def unfreeze(self, joint_index):
         self.frozen.pop(joint_index, None)
 
+    def set_home_here(self, joint_index):
+        """Call where the joint is now 0 (the origin; FOCUS: the infinity stop), without
+        moving or homing: SETPOS it to 0 and every other joint where it is. Then it can be
+        jogged and read here as if a HOME had put it there."""
+        if self.busy:
+            return False, 'Busy'
+        b = self.bench
+        if b.moving:
+            return False, 'Not while moving'
+        try:
+            b.bridge._read_status()
+        except Exception as e:   # noqa: BLE001 - LinkError, or not connected
+            return False, f'No status: {e}'
+        steps = b.steps
+        if steps is None:
+            return False, 'Not connected'
+        j = self.joint(joint_index)
+        steps = list(steps)
+        steps[joint_index] = j.to_steps(0.0)
+        reply = b._request('SETPOS', *steps)
+        if reply is None or not reply.ok:
+            return False, 'SETPOS refused' if reply else 'No connection'
+        b.bridge._read_status()
+        b.stale.discard(joint_index)
+        self.homed.add(joint_index)
+        # tick() drops a joint whose latest HOME isn't the one that set its count: this is.
+        self._last_run[joint_index] = b.tune_run
+        self._say(f'{j.name}: home (0) set here, without moving. Jog from here.')
+        return True, ''
+
     def go_origin(self, joint_index):
         """Move to 0 (the RViz start pose, as arm.yaml's offset now puts it)."""
         if joint_index not in self.homed:

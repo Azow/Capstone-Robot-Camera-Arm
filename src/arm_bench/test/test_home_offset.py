@@ -270,3 +270,23 @@ def test_turn_scan_of_yaw_gives_steps_per_unit(bench, monkeypatch, turns, home_f
     assert (i in ho.homed) == home_first
     if home_first:
         assert abs(ho.reading(i) - j.homing.end) < 1e-3
+
+
+def test_set_home_here_then_jog_without_homing(bench):
+    """FOCUS: call where it is 0 (no HOME), then jog and read from there."""
+    b, _sim = bench
+    i = _index(b, 'FOCUS')
+    ho = HomeOffset(b)
+    assert not ho.jog(i, 1.0)[0]                       # nothing known yet
+    assert ho.set_home_here(i)[0], ho.message
+    assert i in ho.homed and b.position_known(i)
+    assert ho.reading(i) == pytest.approx(0.0, abs=1e-9)
+    for _ in range(5):                                 # tick() keeps it (no other HOME)
+        b.poll()
+        ho.tick()
+    assert i in ho.homed, ho.message
+    assert ho.jog(i, 15.0)[0]
+    assert ho.set_home_here(i) == (False, 'Not while moving')
+    _wait(b, ho)
+    assert math.degrees(ho.reading(i)) == pytest.approx(15.0, abs=0.1)
+    assert ho.offset(i) is not None

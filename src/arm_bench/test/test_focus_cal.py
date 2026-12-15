@@ -60,7 +60,7 @@ def test_problems_catch_angles_out_of_order_or_past_infinity():
     assert any('50 cm' in p and '40 cm' in p for p in cal.problems())
     cal = FocusCalibration(SHORT)
     cal.record(60, -1.0)
-    assert any('infinity stop' in p for p in cal.problems())
+    assert any('below 0' in p for p in cal.problems())
 
 
 def test_curve_is_linear_in_inverse_distance_through_the_points():
@@ -87,6 +87,58 @@ def test_snippet_is_a_lens_table_that_lens_py_reads_the_same_way():
     assert lens.min_focus == pytest.approx(0.2)
     for d_cm in (20, 22, 27, 33, 40, 47, 60, 75, 150, 500):
         assert math.degrees(lens.angle(d_cm / 100)) == pytest.approx(cal.curve(d_cm))
+
+
+# The arm's readings of 2026-12-14: 0 at the close-focus stop, growing toward infinity.
+FROM_CLOSE = {70: 0, 75: 15, 80: 30, 90: 64, 100: 85, 110: 110, 120: 123, 130: 140,
+              150: 163, 160: 173, 180: 184, 200: 199}
+
+
+def _from_close(throw_deg=300.0):
+    cal = FocusCalibration(distances_cm=(), throw_deg=throw_deg)
+    for d, a in FROM_CLOSE.items():
+        cal.record(d, a)
+    return cal
+
+
+def test_counting_from_the_close_stop_is_valid_and_fits_infinity():
+    cal = _from_close()
+    assert cal.counts_from() == 'close'
+    assert cal.problems() == []
+    # A line in 1/d through the 4 farthest points reaches ~302 deg: capped at the throw.
+    angle, how = cal.infinity_angle()
+    assert angle == 300.0 and 'capped' in how
+    assert _from_close(None).infinity_angle()[0] == pytest.approx(301.76, abs=0.01)
+    assert _measured().counts_from() == 'infinity'
+    assert _measured().infinity_angle() == (0.0, 'the infinity stop (0)')
+    for d, a in FROM_CLOSE.items():
+        assert cal.curve(d) == pytest.approx(a)
+    assert cal.curve(50) == 0.0                     # nearer than 0.7 m: the close stop
+    assert 199 < cal.curve(10_000) < 300            # far: heading for the infinity end
+
+
+def test_angles_must_go_one_way_and_stay_in_the_throw():
+    cal = _from_close()
+    cal.clear(100)
+    cal.record(100, 20.0)                           # between 80 (30) and 90 (64): wrong way
+    assert any('100 cm' in p and 'grow' in p for p in cal.problems())
+    cal = _from_close()
+    cal.record(200, 450.0)                          # mean 324.5: past the 300 deg throw
+    assert any('past the 300 deg throw' in p for p in cal.problems())
+
+
+def test_close_stop_snippet_is_a_table_lens_py_reads_the_same_way():
+    lens_mod = pytest.importorskip('camera_path_ik.lens')
+    cal = _from_close()
+    text = cal.snippet()
+    assert '0 = the close-focus stop' in text
+    data = yaml.safe_load(text)
+    assert [math.inf, 300.0] in data['points'] and [0.7, 0.0] in data['points']
+    lens = lens_mod.LensModel.from_dict({'name': 'test', **data})
+    assert lens.min_focus == pytest.approx(0.7)
+    for d_cm in (60, 70, 72, 85, 100, 140, 175, 200, 300, 1000):
+        assert math.degrees(lens.angle(d_cm / 100)) == pytest.approx(cal.curve(d_cm))
+    assert math.degrees(lens.angle(math.inf)) == pytest.approx(300.0)
 
 
 def test_save_and_load_keep_readings_and_empty_distances(tmp_path):

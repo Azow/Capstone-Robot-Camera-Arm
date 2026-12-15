@@ -30,10 +30,11 @@ LINEAR_STEPS = (0.1, 1.0, 5.0, 20.0, 50.0)   # mm
 FOCUS_STEPS = (0.1, 0.5, 1.0, 5.0, 15.0)     # deg: sharp focus needs fine steps
 FOCUS_FILE = 'focus_calibration.csv'          # next to results.csv
 
-FOCUS_HELP = ('Home Focus (0 = infinity stop). Pick a distance, put a target that far from the '
-              'sensor-plane mark, jog with + until sharp, Record. Then Copy YAML into lens.yaml.')
-FOCUS_TIP = ('Always finish with + (from the infinity side): if you go past sharp, back off '
-             "with - and come in with + again, so gear backlash doesn't shift the reading.\n"
+FOCUS_HELP = ('Home Focus or Set home here at a stop (0, either end). Pick a distance, put a '
+              'target that far from the sensor-plane mark, jog until sharp, Record. Then Copy '
+              'YAML into lens.yaml.')
+FOCUS_TIP = ('Finish every reading moving the same way (e.g. always with +): if you go past '
+             "sharp, back off and come in again, so gear backlash doesn't shift the reading.\n"
              'Record again for a repeat: the mean is used, and Spread shows how repeatable it '
              'was.\nCopy YAML gives model: table, min_focus_m and points: paste them over '
              'those keys in\narm_config/config/lens.yaml, rebuild arm_config and restart the '
@@ -49,13 +50,13 @@ HELP = ('1. Pick a joint and power it.  2. Home: it stops just off its stop or g
 NOTES = {
     'THETA': 'Homes clockwise (from the top) to its gate.',
     'YAW': 'Homes clockwise (from the top) to its gate.',
-    'PITCH': 'Homes FORWARD (camera tilts down, past straight down) into its stop by stall, '
-             'then 3 touches. The offset also moves min (where homing ends).',
+    'PITCH': 'Homes CAMERA BACK (camera tilts up, past straight up) into its stop by stall, '
+             'then 3 touches. The offset also moves max (where homing ends).',
     'Z': 'Homes UP into its top stop: then jog DOWN to the origin.',
     'R': 'Homes in, to fully retracted. The stall is the origin (stop_at 0): set an offset '
          'only if the start pose is somewhere else.',
-    'FOCUS': 'Homes to the lens\'s infinity stop. The stall is the origin (stop_at 0): set an '
-             'offset only if the start pose is somewhere else.',
+    'FOCUS': 'Homes into a lens stop (on the arm: close focus). The stall is the origin '
+             '(stop_at 0): set an offset only if the start pose is somewhere else.',
 }
 
 
@@ -249,12 +250,14 @@ class HomeOffsetPanel(QWidget):
         self.focus_path = os.path.join(folder, FOCUS_FILE)
         # Logged once the window is built (its console comes after this tab).
         notes = []
+        lens = self.bench.arm_config.lens or {}
+        throw = float(lens['throw_deg']) if 'throw_deg' in lens else None   # Focus's range
         try:
-            self.focus_cal = FocusCalibration.load(self.focus_path)
+            self.focus_cal = FocusCalibration.load(self.focus_path, throw)
             loaded = os.path.exists(self.focus_path)
         except ValueError as e:
             notes.append(f'Focus calibration: {e}; starting a new one')
-            self.focus_cal = FocusCalibration()
+            self.focus_cal = FocusCalibration(throw_deg=throw)
             loaded = False
 
         self.focus_box = QWidget()
@@ -271,13 +274,13 @@ class HomeOffsetPanel(QWidget):
         self.focus_table = QTableWidget(0, 4)
         self.focus_table.setHorizontalHeaderLabels(['Distance', 'Angle', 'Readings', 'Spread'])
         self.focus_table.horizontalHeaderItem(1).setToolTip('Mean of the readings, deg from '
-                                                            'the infinity stop')
+                                                            'home (0)')
         self.focus_table.verticalHeader().setVisible(False)
         self.focus_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.focus_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.focus_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.focus_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.focus_table.setMinimumHeight(185)    # the five default distances and a header
+        self.focus_table.setMinimumHeight(150)    # about four rows; it scrolls for the rest
         self.focus_table.itemSelectionChanged.connect(self._focus_plot_update)
         left.addWidget(self.focus_table, 1)
 
@@ -329,8 +332,11 @@ class HomeOffsetPanel(QWidget):
         self.focus_plot = FocusPlot()
         right.addWidget(self.focus_plot, 1)
         right.addWidget(self._build_focus_jog())
-        right.addWidget(self.focus_now)
-        right.addWidget(self.focus_check)
+        status = QHBoxLayout()
+        status.addWidget(self.focus_now)
+        status.addStretch()
+        status.addWidget(self.focus_check)
+        right.addLayout(status)
         row.addLayout(right, 3)
         self._focus_refresh()
         if self.focus_table.rowCount():
@@ -340,14 +346,15 @@ class HomeOffsetPanel(QWidget):
     def _build_focus_jog(self):
         """Jog like the Speed / accel test page: a step, and the speed and acceleration to
         move it at (defaults: the bench's, a quarter of arm.yaml's limits)."""
-        box = QGroupBox('Jog')
+        box = QWidget()          # no frame: the tab is short on height
         grid = QGridLayout(box)
+        grid.setContentsMargins(0, 4, 0, 0)
         self.focus_minus = QPushButton('−')
         self.focus_plus = QPushButton('+')
         for button in (self.focus_minus, self.focus_plus):
             button.setFixedWidth(44)
-        self.focus_minus.setToolTip('Toward the infinity stop')
-        self.focus_plus.setToolTip('Toward close focus (finish on this one)')
+        self.focus_minus.setToolTip('Smaller angle (back toward home, 0)')
+        self.focus_plus.setToolTip('Larger angle (away from home, 0)')
         self.focus_minus.clicked.connect(lambda: self._focus_jog(-1))
         self.focus_plus.clicked.connect(lambda: self._focus_jog(+1))
         self.focus_step = QComboBox()
@@ -369,14 +376,25 @@ class HomeOffsetPanel(QWidget):
             self.focus_speed.setMaximum(abs(steps_to_display(j, MAX_TEST_RATE)))
             self.focus_speed.setValue(abs(speed))
             self.focus_accel.setValue(abs(accel))
-        grid.addWidget(self.focus_minus, 0, 0)
-        grid.addWidget(self.focus_step, 0, 1)
-        grid.addWidget(self.focus_plus, 0, 2)
-        grid.addWidget(QLabel('Speed'), 0, 3)
-        grid.addWidget(self.focus_speed, 0, 4)
-        grid.addWidget(QLabel('Accel'), 0, 5)
-        grid.addWidget(self.focus_accel, 0, 6)
-        grid.setColumnStretch(1, 1)
+        title = QLabel('<b>Jog</b>')
+        grid.addWidget(title, 0, 0)
+        grid.addWidget(self.focus_minus, 0, 1)
+        grid.addWidget(self.focus_step, 0, 2)
+        grid.addWidget(self.focus_plus, 0, 3)
+        grid.addWidget(QLabel('Speed'), 0, 4)
+        grid.addWidget(self.focus_speed, 0, 5)
+        grid.addWidget(QLabel('Accel'), 0, 6)
+        grid.addWidget(self.focus_accel, 0, 7)
+        self.focus_set_home = QPushButton('Set home here (0)')
+        self.focus_set_home.setToolTip(
+            'Call where the ring is now 0 without moving or homing, then jog from there.\n'
+            'Do it with the ring at one of its stops (the close-focus stop or the infinity '
+            "stop),\nthe same one Focus homes to in the main app, so lens.yaml's angles "
+            'mean the same there.')
+        self.focus_set_home.clicked.connect(
+            lambda: self._report(self.ho.set_home_here(self.joint_index)))
+        grid.addWidget(self.focus_set_home, 1, 1, 1, 3)
+        grid.setColumnStretch(2, 1)
         return box
 
     # ----- focus calibration ---------------------------------------------------------
@@ -470,8 +488,7 @@ class HomeOffsetPanel(QWidget):
             self.focus_check.setText('<span style="color:#c00">' + '<br>'.join(problems)
                                      + '</span>')
         else:
-            self.focus_check.setText('<span style="color:green">These points make a valid '
-                                     'lens table</span>')
+            self.focus_check.setText('<span style="color:green">Valid lens table</span>')
         self._focus_plot_update()
 
     def _focus_plot_update(self):
@@ -491,6 +508,9 @@ class HomeOffsetPanel(QWidget):
         has = d is not None
         for button in (self.focus_minus, self.focus_plus):
             button.setEnabled(on_and_homed)
+        b = self.bench
+        self.focus_set_home.setEnabled(b.connected and b.joint_on(self.joint_index)
+                                       and not b.moving and not self.ho.busy)
         self.focus_record.setEnabled(on_and_homed and has and angle is not None)
         readings = has and bool(self.focus_cal.readings.get(d))
         self.focus_undo.setEnabled(readings)
