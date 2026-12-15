@@ -66,17 +66,17 @@ def test_snippet_and_check():
     assert 'outside the limits' in calibrate.check(str(CONFIG), 'R', rr.values)
 
 
-def test_pitch_offset_moves_min_with_the_stop():
-    # Pitch homes by stall forward (camera down): a stop_at past min-backoff alone would be
-    # refused (homing would end outside the limits), so the offset brings min along.
+def test_pitch_offset_moves_max_with_the_stop():
+    # Pitch homes by stall camera-back (camera up): a stop_at past max+backoff alone would be
+    # refused (homing would end outside the limits), so the offset brings max along.
     config = load_config(CONFIG)
     pitch = _joint(config, 'PITCH')
     assert calibrate.offset_key(pitch) == 'stop_at'
-    r = calibrate.offset_result(pitch, -2.4)
-    assert r.values == {('homing', 'stop_at'): -2.4,
-                        ('min',): pytest.approx(-2.4 + pitch.homing.backoff)}
+    r = calibrate.offset_result(pitch, 2.4)
+    assert r.values == {('homing', 'stop_at'): 2.4,
+                        ('max',): pytest.approx(2.4 - pitch.homing.backoff)}
     text = calibrate.snippet(pitch, r, when='now')
-    assert '    min: -2.35000' in text and '      stop_at: -2.40000' in text
+    assert '    max: 2.35000' in text and '      stop_at: 2.40000' in text
     assert calibrate.check(str(CONFIG), 'PITCH', r.values) is None
 
 
