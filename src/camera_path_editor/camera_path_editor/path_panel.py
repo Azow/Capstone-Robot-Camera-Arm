@@ -1017,12 +1017,18 @@ class PathPanel(QMainWindow):
             return
         self._homeable = homeable
         self._home_menu.clear()
+        if homeable:
+            self._home_menu.addAction('Home all (the full cycle)',
+                                      lambda: self._arm_call('home_all'))
+            self._home_menu.addSeparator()
         for name in homeable:
             self._home_menu.addAction(f'Home {name}', lambda n=name: self._home_joint(n))
         if homeable:
             self._home_button.setToolTip(
-                'Home one joint: it drives into its hard stop until the motor stalls\n'
-                '(StallGuard), takes that as its position, and backs off.\n'
+                'Home all: the full cycle in arm.yaml\'s home_sequence (R, R in to 0,\n'
+                'Yaw, R out to 1 cm, Z, Pitch). Or home one joint: it drives into its\n'
+                'hard stop until the motor stalls (or to its gate), takes that as its\n'
+                'position, and backs off.\n'
                 'The joints with no homing: Arm ▾ → Set home here.')
         else:
             self._home_button.setToolTip('No joint can home: none has a homing: block in '

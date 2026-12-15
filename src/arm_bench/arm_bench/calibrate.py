@@ -10,8 +10,8 @@ Origin first, then range, for every joint. The origin is the pose the arm starts
       the origin, Set origin here: gate_at. No limits.
   PITCH (stall camera-back into its camera-up stop; or an optical gate): Home, jog to level, Mark
       level (0): the origin, stop_at (gate_at). Jog to straight down, Mark the second angle
-      (-90 deg, editable): steps_per_unit. A stall also gives the limit on the stop's side
-      (stop_limit); the other limit stays as arm.yaml has it.
+      (-90 deg, editable): steps_per_unit. A stall also gives the backoff that ends homing on
+      arm.yaml's limit on the stop's side (stop_limit); the limits stay as arm.yaml has them.
   Z (homes UP into its top stop): drive down into the base (stall), jog up to the origin
       (the belt just tensioned, the arm just lifting), Set origin here. Find the top (HOME):
       stop_at, then it drives back to the origin to check; jog and Set origin here again to
@@ -310,12 +310,20 @@ def offset_result(joint, offset):
 
 def stop_limit(joint, stop_at, r):
     """PITCH homing by stall: arm_config wants the limit on the stop's side between where
-    homing ends (stop_at - direction x backoff) and the stop. Put it where homing ends, into
-    Result `r`."""
+    homing ends (stop_at - direction x backoff) and the stop. Keep arm.yaml's limit (it is
+    chosen to stay clear of the stop, e.g. Pitch max 45 deg up) and set backoff so homing
+    ends on it; only if the new stop is not past that limit, move the limit to where homing
+    ends with the current backoff. Into Result `r`."""
     h = joint.homing
     side = 'max' if h.direction > 0 else 'min'
-    r.values[(side,)] = round(stop_at - h.direction * h.backoff, 5)
-    r.notes[(side,)] = 'where homing ends, backoff inside the stop'
+    limit = joint.limit_max if h.direction > 0 else joint.limit_min
+    backoff = h.direction * (stop_at - limit)
+    if backoff > 1e-9:
+        r.values[('homing', 'backoff')] = round(backoff, 5)
+        r.notes[('homing', 'backoff')] = f'homing ends on {side} ({_fmt(limit)}), arm.yaml\'s limit'
+    else:
+        r.values[(side,)] = round(stop_at - h.direction * h.backoff, 5)
+        r.notes[(side,)] = 'where homing ends, backoff inside the stop'
 
 
 def _fmt(v):

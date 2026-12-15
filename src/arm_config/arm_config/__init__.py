@@ -13,6 +13,7 @@ test can use it.
     j.homing, j.homing_requests()     # homing (None, or [(HOMECFG, args), (HOMESG|HOMEGATE, args)])
     j.homecfg_args(), j.homesg_args(), j.homegate_args()   # each of those alone (None: n/a)
     cfg.jog.lateral.speed, cfg.jog.z.accel, ...   # live jogging's camera limits (None: none)
+    cfg.home_sequence   # the full homing cycle: [HomeStep('home', 'R'), HomeStep('move', 'R', 0.0)..]
 
 `JointConfig.min/max` are the limits the planner, jogging and the board use. For a continuous
 joint those are home +/- WIDE_STEPS (effectively none); the yaml's own min/max are kept in
@@ -229,12 +230,25 @@ class JogConfig:
     focus: JogAxis         # focus ring, rad/s
 
 
+@dataclass(frozen=True)
+class HomeStep:
+    """One step of the full homing cycle (arm.yaml home_sequence:)."""
+    kind: str              # 'home' (HOME by its homing: block) | 'move' (to `value`)
+    joint: str             # board name
+    value: float = None    # move: joint units ('min'/'max' already resolved)
+
+    def __str__(self):
+        return (f'home {self.joint}' if self.kind == 'home'
+                else f'move {self.joint} to {self.value:g}')
+
+
 class ArmConfig:
 
     def __init__(self, joints, lens=None, full_steps_per_rev=200, path=None, lens_path=None,
-                 jog=None):
+                 jog=None, home_sequence=()):
         self.joints = list(joints)
         self.jog = jog
+        self.home_sequence = list(home_sequence)
         self.lens = lens or {}
         self.full_steps_per_rev = full_steps_per_rev
         self.path = path
@@ -587,6 +601,70 @@ def _jog(raw):
     return JogConfig(**axes)
 
 
+def move_range(joint):
+    """Where the homing cycle may move a joint: its limits, stretched to its homing stop
+    (stall homing) so it can go right up to the stop (R pulled in to 0 for Yaw's homing)."""
+    lo, hi = joint.min, joint.max
+    h = joint.homing
+    if h is not None and h.method == 'stall':
+        lo, hi = min(lo, h.stop_at), max(hi, h.stop_at)
+    return lo, hi
+
+
+def _home_sequence(raw, joints):
+    """home_sequence: a list of 'home <JOINT>' and 'move <JOINT> <value|min|max>'. A joint
+    is moved only after the cycle has homed it (its position is unknown before)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ConfigError('home_sequence must be a list of "home <JOINT>" / '
+                          '"move <JOINT> <value|min|max>"')
+    by_name = {j.name: j for j in joints}
+    steps, homed = [], set()
+    for n, item in enumerate(raw, 1):
+        where = f'home_sequence step {n} ({item!r})'
+        words = str(item).split()
+        if len(words) < 2 or words[0] not in ('home', 'move'):
+            raise ConfigError(f'{where}: want "home <JOINT>" or "move <JOINT> <value|min|max>"')
+        kind, name = words[0], words[1].upper()
+        j = by_name.get(name)
+        if j is None:
+            raise ConfigError(f'{where}: no joint {name}; joints are {", ".join(by_name)}')
+        if kind == 'home':
+            if len(words) != 2:
+                raise ConfigError(f'{where}: want "home <JOINT>"')
+            if j.homing is None:
+                raise ConfigError(f'{where}: {name} has no homing: block')
+            homed.add(name)
+            steps.append(HomeStep('home', name))
+            continue
+        if len(words) != 3:
+            raise ConfigError(f'{where}: want "move <JOINT> <value|min|max>"')
+        if name not in homed:
+            raise ConfigError(f'{where}: home {name} earlier in the cycle first (its '
+                              'position is unknown until then)')
+        if words[2] in ('min', 'max'):
+            value = j.min if words[2] == 'min' else j.max
+        else:
+            try:
+                value = float(words[2])
+            except ValueError:
+                raise ConfigError(f'{where}: {words[2]!r} is not a number, min or max')
+        lo, hi = move_range(j)
+        if not lo - 1e-9 <= value <= hi + 1e-9:
+            raise ConfigError(f'{where}: {value:g} is outside [{lo:g}, {hi:g}] (the limits, '
+                              'stretched to the homing stop)')
+        steps.append(HomeStep('move', name, value))
+    # After the cycle the board's limits are back: every moved joint must end inside them.
+    last = {st.joint: st.value for st in steps if st.kind == 'move'}
+    for name, value in last.items():
+        j = by_name[name]
+        if not j.min - 1e-9 <= value <= j.max + 1e-9:
+            raise ConfigError(f'home_sequence: {name} ends at {value:g}, outside its limits '
+                              f'[{j.min:g}, {j.max:g}]: move it back inside before the end')
+    return steps
+
+
 def parse(data, base_dir, path=None, board_joints=None):
     full_steps = int(data.get('full_steps_per_rev', 200))
     blocked = data.get('gate_blocked_reads', 1)
@@ -616,7 +694,8 @@ def parse(data, base_dir, path=None, board_joints=None):
     if dup:
         raise ConfigError(f'driver names must be unique, repeated: {", ".join(dup)}')
 
-    cfg = ArmConfig(joints, lens, full_steps, path, lens_file, jog=_jog(data.get('jog')))
+    cfg = ArmConfig(joints, lens, full_steps, path, lens_file, jog=_jog(data.get('jog')),
+                    home_sequence=_home_sequence(data.get('home_sequence'), joints))
     if board_joints is not None:
         cfg.check_order(board_joints)
     return cfg

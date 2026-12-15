@@ -67,17 +67,22 @@ def test_snippet_and_check():
 
 
 def test_pitch_offset_moves_max_with_the_stop():
-    # Pitch homes by stall camera-back (camera up): a stop_at past max+backoff alone would be
-    # refused (homing would end outside the limits), so the offset brings max along.
+    # Pitch homes by stall camera-back (camera up): a new stop_at alone would end homing
+    # off max, so the offset keeps arm.yaml's max and sets backoff to end homing on it.
     config = load_config(CONFIG)
     pitch = _joint(config, 'PITCH')
     assert calibrate.offset_key(pitch) == 'stop_at'
     r = calibrate.offset_result(pitch, 2.4)
     assert r.values == {('homing', 'stop_at'): 2.4,
-                        ('max',): pytest.approx(2.4 - pitch.homing.backoff)}
+                        ('homing', 'backoff'): pytest.approx(2.4 - pitch.limit_max)}
     text = calibrate.snippet(pitch, r, when='now')
-    assert '    max: 2.35000' in text and '      stop_at: 2.40000' in text
+    assert '    max:' not in text and '      stop_at: 2.40000' in text
+    assert f'      backoff: {2.4 - pitch.limit_max:.5f}' in text
     assert calibrate.check(str(CONFIG), 'PITCH', r.values) is None
+    # A stop inside max: max moves to where homing ends, backoff inside the stop.
+    r = calibrate.offset_result(pitch, 0.5)
+    assert r.values[('max',)] == pytest.approx(0.5 - pitch.homing.backoff)
+    assert ('homing', 'backoff') not in r.values
 
 
 # ----- against the fake board ------------------------------------------------------------

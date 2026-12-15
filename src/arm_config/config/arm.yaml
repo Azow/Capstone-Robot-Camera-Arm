@@ -90,7 +90,7 @@
 #       touches, retouch, max_spread   as for stall (retouch: backed off past the trip)
 #     No sgt, current_ma, drop, filter, confirm, learn, clearance or stop_at.
 #
-# TEMPORARY: THETA, YAW and PITCH are continuous for testing.
+# TEMPORARY: THETA and YAW are continuous for testing.
 # THETA and YAW home to optical gates (D-40): their gate_at values are placeholders until the
 # calibration tool measures them. PITCH homes camera-back (camera up) by stall into its stop.
 
@@ -101,6 +101,22 @@ lens: lens.yaml                  # same directory
 # Console's ENDSTOPS shows on a gate's pin with its slot BLOCKED, 1 or 0. Restart arm_bridge
 # after changing it (no reflash). Wrong = homing fails with "gate never cleared".
 gate_blocked_reads: 1            # CHECK with ENDSTOPS (HESAI A110: usually 1)
+
+# The full homing cycle (Home all in the main app; ArmBridge.home_all in bridge.py), in order:
+#   home <JOINT>                   HOME it by its homing: block
+#   move <JOINT> <value|min|max>   move it there (joint units), only after the cycle homed it.
+#                                  A stall joint may go past its soft limit as far as its
+#                                  homing stop (R in to 0): the board's limit is stretched for
+#                                  the cycle and put back at the end.
+# Joints not homed here keep the position the board has for them (after a board reset: 0,
+# the rest pose, D-27); the cycle says which. The others don't move while one joint does.
+home_sequence:
+  - home R
+  - move R 0.0                   # pulled right in: clear for Yaw's turn
+  - home YAW
+  - move R min                   # back out to 1 cm
+  - home Z
+  - home PITCH
 
 # Live jogging's limits, on the CAMERA rather than the joints (docs/controller_jog_plan.md,
 # "Camera-frame limits"). speed = full stick, accel = how fast that speed is reached or left.
@@ -202,10 +218,11 @@ joints:
     kind: prismatic
     continuous: false
     # 200 mm of travel from the origin (0 = the retracted stop, where homing finds it) to
-    # the far stop (2026-12-14). Limits 5 mm inside each stop: normal moves stay in them,
-    # only homing goes past (it ends 5 mm out, on min). So 0 (the RViz start pose) is outside
-    # the limits: a path or move to R = 0 is refused.
-    min: 0.005
+    # the far stop (2026-12-14). min 1 cm out from the retracted stop (2026-12-14), max 5 mm
+    # inside the far stop: normal moves stay in them; only homing goes past (it ends on min,
+    # backoff 1 cm), and the full homing cycle pulls R in to 0 for Yaw (home_sequence). So 0
+    # (the RViz start pose) is outside the limits: a path or move to R = 0 is refused.
+    min: 0.01
     max: 0.195
     home: 0.0
     max_velocity: 0.45
@@ -224,7 +241,7 @@ joints:
       accel: 0.5
       search: 0.26               # the whole range (0..0.2), the clearance and a little more
       stop_at: 0.0               # fully retracted = R's min and home
-      backoff: 0.005
+      backoff: 0.01              # homing ends 1 cm out = min
       clearance: 0.03
       touches: 3
       retouch: 0.02
@@ -277,9 +294,11 @@ joints:
     # gets only half of this current. max_velocity: under the 40000 steps/s cap (9.5).
     urdf_name: Pitch
     kind: revolute
-    continuous: true             # TEMPORARY
-    min: -1.57
-    max: 1.57
+    continuous: false
+    # Soft limits (2026-12-14): 0 = level, + tilts up. min = straight down (-90 deg), max =
+    # 45 deg up, well short of the camera-back stop (stop_at) so jogging and paths never reach it.
+    min: -1.5708
+    max: 0.7854
     home: 0.0
     max_velocity: 9.0
     max_accel: 4.0
@@ -303,7 +322,8 @@ joints:
       accel: 4.0
       search: 4.0                # from camera down, up past straight up, and a margin
       stop_at: 1.62              # PLACEHOLDER until measured (just past straight up)
-      backoff: 0.05              # homing ends at stop_at - 0.05 = max
+      backoff: 0.8346            # homing ends at stop_at - backoff = max (0.7854, 45 deg up);
+                                 # re-set it to stop_at - 0.7854 when stop_at is measured
       clearance: 0.15            # it may start against the stop: first tilt 0.15 rad down
       touches: 3
       retouch: 0.15

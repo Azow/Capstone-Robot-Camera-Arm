@@ -40,7 +40,7 @@ from collections import deque
 from arm_bridge import protocol as p
 from arm_bridge.fake_homing import GateSim, HomingSim, gate_pin, new_rng
 
-FIRMWARE = 'fake-0.9'   # in step with the real sketch's version
+FIRMWARE = 'fake-0.10'   # in step with the real sketch's version
 
 # The pretend lens for STALLSEEK: the ring's two hard stops are this many steps apart, a
 # little short of what arm_config's arm.yaml predicts (300 deg x 916.73 = 4800), so the test

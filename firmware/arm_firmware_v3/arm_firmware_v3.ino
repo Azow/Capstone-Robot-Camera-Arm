@@ -57,7 +57,7 @@
 // Decisions D-10, D-12, D-16, D-35. The motors, currents and microsteps are in
 // src/arm_config/config/arm.yaml, not here.
 
-const char* const kFirmwareVersion = "0.9";
+const char* const kFirmwareVersion = "0.10";  // 0.10: the cooling fan (J50 = FAN0) on at boot
 
 // Which firmware this is:
 //   1 = bench build: everything below plus the bench test commands (STALLSEEK, the focus stall
@@ -157,9 +157,13 @@ const uint32_t kSpiSck = PA5;
 const uint32_t kSpiMiso = PA6;
 const uint32_t kSpiMosi = PA7;
 
-// Outputs we never use. Driven off at startup so nothing heats or spins by accident.
+// Heaters and fans: driven off at startup so nothing heats or spins by accident, then the
+// cooling fan is switched on.
 const uint32_t kHeaterPins[] = {PA2, PA3, PB10, PB11, PA1};          // HE0..HE3, bed
 const uint32_t kFanPins[] = {PA8, PE5, PD12, PD13, PD14, PD15};      // FAN0..FAN5
+// The electronics' cooling fan, on from boot (2026-12-14): plugged into J50 = FAN0 (PA8).
+// Its voltage (5 V / 12 V / VIN) is the jumper beside the fan headers, not set here.
+const uint32_t kCoolingFanPin = PA8;
 
 // =============================================================================================
 // 3. Types
@@ -607,8 +611,8 @@ void say(const char* format, ...) {
 // 4. Hardware
 // =============================================================================================
 
-// Disables every driver slot, turns heaters and fans off, and sets up the endstop inputs.
-// First thing in setup().
+// Disables every driver slot, turns heaters and the spare fans off, the cooling fan on
+// (kCoolingFanPin), and sets up the endstop inputs. First thing in setup().
 void makeSafe() {
   for (const DriverSlotPins& slot : kSlotPins) {
     digitalWrite(slot.enable, HIGH);  // set the level before switching to output: no glitch
@@ -622,6 +626,7 @@ void makeSafe() {
     digitalWrite(pin, LOW);
     pinMode(pin, OUTPUT);
   }
+  digitalWrite(kCoolingFanPin, HIGH);  // the cooling fan (J50 = FAN0): always on
   // Pulled up so a disconnected optical endstop reads as triggered (D-24).
   for (uint32_t pin : kEndstopPins) {
     pinMode(pin, INPUT_PULLUP);
@@ -2955,7 +2960,7 @@ void readSerial() {
 }
 
 void setup() {
-  makeSafe();            // drivers disabled, heaters and fans off, before anything else
+  makeSafe();            // drivers disabled, heaters off, cooling fan on, before anything else
   Serial.begin(115200);  // USB serial: the baud rate is ignored
   beginCycleCounter();
   // No beginDrivers() here: the driver pins are set up by the first COMMIT.

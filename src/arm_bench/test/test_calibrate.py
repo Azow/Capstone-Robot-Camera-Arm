@@ -78,11 +78,10 @@ def test_pitch_two_marks():
     assert r.values[('steps_per_unit',)] == pytest.approx(pitch.steps_per_unit, rel=1e-3)
     assert r.values[('homing', 'stop_at')] == pytest.approx(math.radians(100), abs=1e-3)
     assert ('homing', 'gate_at') not in r.values
-    # The limit on the stop's side goes where homing ends (backoff inside the stop), so
-    # arm_config takes it; the other limit stays as arm.yaml has it.
-    end = math.radians(100) - pitch.homing.backoff
-    assert r.values[('max',)] == pytest.approx(end, abs=1e-3)
-    assert ('min',) not in r.values and not r.todo
+    # Both limits stay as arm.yaml has them; backoff is set so homing ends on max.
+    backoff = math.radians(100) - pitch.limit_max
+    assert r.values[('homing', 'backoff')] == pytest.approx(backoff, abs=1e-3)
+    assert ('max',) not in r.values and ('min',) not in r.values and not r.todo
     assert calibrate.check(CONFIG, 'PITCH', r.values) is None
     # A second mark the wrong way round is not used.
     cal.second = quarter
@@ -225,7 +224,8 @@ def test_pitch_home_and_marks(cal_bench):
     assert r.values[('steps_per_unit',)] == pytest.approx(pitch.steps_per_unit, rel=1e-3)
     stop_at = (stop_pos - 800) / pitch.steps_per_unit
     assert r.values[('homing', 'stop_at')] == pytest.approx(stop_at, abs=1e-4)
-    assert r.values[('max',)] == pytest.approx(stop_at - pitch.homing.backoff, abs=1e-4)
+    assert r.values[('homing', 'backoff')] == pytest.approx(stop_at - pitch.limit_max, abs=1e-4)
+    assert ('max',) not in r.values
 
 
 def test_z_down_origin_top_and_back(cal_bench):

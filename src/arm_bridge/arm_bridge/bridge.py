@@ -5,9 +5,12 @@ board directly. Everything runs on one thread: call poll() regularly and the
 command methods in between.
 """
 
+import copy
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from arm_config import move_range
 
 from arm_bridge import protocol as p
 from arm_bridge.link import BoardLink, LinkError
@@ -30,6 +33,16 @@ class Run:
     go_sent: bool = False
     end_sent: bool = False
     start_of: dict = field(default_factory=dict)   # SEG seq -> run time it starts, s
+
+
+@dataclass
+class HomeCycle:
+    """The full homing cycle in progress (arm.yaml home_sequence; ArmBridge.home_all)."""
+    steps: list                # arm_config.HomeStep
+    k: int = 0                 # the step running
+    waiting: str = None        # 'home' (HOMED of steps[k].joint) | 'move' (its DONE)
+    stretched: set = field(default_factory=set)   # board names whose LIMITS are stretched
+    homed: list = field(default_factory=list)     # URDF names homed so far
 
 
 @dataclass
@@ -76,6 +89,8 @@ class ArmBridge:
         self.homeable = []                 # board names of the joints HOME can home (D-38)
         self.sg_events = None              # a list: SG/TOUCH/SCANNED events are appended to it,
         #                                    and HOMED/FAULT/STOPPED too (how a trace ends)
+        self.cycle = None                  # the full homing cycle in progress (HomeCycle)
+        self._limits_to_restore = set()    # joints whose stretched LIMITS still need putting back
 
     # ----- connection --------------------------------------------------------
 
@@ -205,6 +220,7 @@ class ArmBridge:
             self._read_status()
             for event in self.link.take_events():
                 self._on_event(event)
+            self._restore_limits()
             self._jog_poll()
         except LinkError as e:
             self._disconnect(e)
@@ -280,6 +296,8 @@ class ArmBridge:
         elif event.name == p.EVENT_FAULT:
             self.run = None
             self._say(self._fault_text(event.values))
+        if self.cycle is not None:
+            self._cycle_event(event)
 
     def _joint_of(self, values):
         try:
@@ -401,6 +419,8 @@ class ArmBridge:
                                 f'({j.homing.method} homing): flash the current firmware')
         if self.jog_enabled:
             return False, 'Turn Jog off first'
+        if self.cycle is not None:
+            return False, 'Home all is running'
         if self.run:
             return False, 'Wait for the arm to stop first'
         try:
@@ -414,6 +434,177 @@ class ArmBridge:
         if ok:
             self._say(f'Homing {j.urdf_name}…')
         return ok, message
+
+    # ----- the full homing cycle (arm.yaml home_sequence) ---------------------
+
+    def home_all(self):
+        """Run arm.yaml's home_sequence: HOME and move the joints in its order (R home, R in
+        to 0, Yaw home, R out to min, Z home, Pitch home). Replies at once; poll() runs it."""
+        steps = self.config.home_sequence
+        if not steps:
+            return False, 'No home_sequence in the config'
+        if not self.link:
+            return False, 'Not connected to the board'
+        if self.cycle is not None:
+            return False, 'Already homing all'
+        if self.jog_enabled:
+            return False, 'Turn Jog off first'
+        if self.run:
+            return False, 'Wait for the arm to stop first'
+        cannot = [self.config.joint(st.joint).urdf_name for st in steps
+                  if st.kind == 'home' and st.joint not in self.homeable]
+        if cannot:
+            return False, (f'This firmware cannot home {", ".join(cannot)}: flash the current '
+                           'firmware')
+        try:
+            self._read_status()
+        except LinkError as e:
+            self._disconnect(e)
+            return False, str(e)
+        if self.board.get('state') != p.IDLE:
+            return False, f'The board is {self.board.get("state", "not reporting")}, not IDLE'
+        if self.board.get('enabled') != '1':
+            return False, 'Turn the motors on first'
+        self.cycle = HomeCycle(list(steps))
+        ok, message = self._cycle_start_step()
+        if not ok:
+            return False, message
+        return True, 'OK'
+
+    def _cycle_text(self, step):
+        c = self.cycle
+        j = self.config.joint(step.joint)
+        what = (f'homing {j.urdf_name}' if step.kind == 'home' else
+                f'moving {j.urdf_name} to {step.value * 1000:g} mm' if j.unit == 'm' else
+                f'moving {j.urdf_name} to {math.degrees(step.value):g} deg')
+        return f'Home all {c.k + 1}/{len(c.steps)}: {what}…'
+
+    def _cycle_start_step(self):
+        """Start steps[k], or finish. (ok, message); a failure ends the cycle."""
+        c = self.cycle
+        if c.k >= len(c.steps):
+            return self._cycle_finish()
+        step = c.steps[c.k]
+        j = self.config.joint(step.joint)
+        if step.kind == 'home':
+            ok, message = self._command('HOME', j.name)
+            if not ok:
+                return self._cycle_fail(message)
+            c.waiting = 'home'
+            self._say(self._cycle_text(step))
+            return True, 'OK'
+        ok, message = self._cycle_move(j, step.value)
+        if not ok:
+            return self._cycle_fail(message)
+        c.waiting = 'move'
+        self._say(self._cycle_text(step))
+        return True, 'OK'
+
+    def _cycle_move(self, j, value):
+        """Move one joint to `value`, the others held. Moves need every joint known: the
+        ones not homed yet are declared where the board counts them (SETPOS of the same
+        steps keeps the homed ones homed). Past a soft limit (toward the homing stop) the
+        board's LIMITS are stretched until the cycle ends."""
+        try:
+            self._read_status()
+        except LinkError as e:
+            self._disconnect(e)
+            return False, str(e)
+        start = p.parse_positions(self.board['pos'])
+        if self.board.get('homed') != '1':
+            ok, message = self._command('SETPOS', *start)
+            if not ok:
+                return False, message
+        i = self.config.names.index(j.name)
+        lo, hi = move_range(j)
+        relaxed = copy.copy(self.config)
+        relaxed.joints = list(self.config.joints)
+        relaxed.joints[i] = replace(j, min=lo, max=hi)
+        if not j.min - 1e-9 <= value <= j.max + 1e-9 and j.name not in self.cycle.stretched:
+            slo, shi = relaxed.joints[i].step_limits()
+            ok, message = self._command('LIMITS', j.name, slo, shi, j.max_rate())
+            if not ok:
+                return False, message
+            self.cycle.stretched.add(j.name)
+        target = relaxed.to_units(start)
+        target[i] = value
+        try:
+            segments, move, _ = plan_run(relaxed, start, [0.0], [target], 0.25)
+        except PlanError as e:
+            return False, str(e)
+        for _, steps in segments:
+            for k in range(len(steps)):
+                if k != i:
+                    steps[k] = start[k]
+        if not segments:
+            return True, 'Already there'
+        self.run = Run(segments, move, done_message=f'{j.urdf_name} moved')
+        self.progress = 0.0
+        return True, 'OK'
+
+    def _cycle_event(self, event):
+        c = self.cycle
+        step = c.steps[c.k]
+        if event.name == p.EVENT_FAULT:
+            self._cycle_fail(self.message, say=False)   # the fault's own text says why
+        elif event.name == p.STOPPED:
+            self._cycle_fail('Stopped')
+        elif c.waiting == 'home' and event.name == p.HOMED \
+                and event.values.get('joint') == step.joint:
+            c.homed.append(self.config.joint(step.joint).urdf_name)
+            self._cycle_next()
+        elif c.waiting == 'move' and event.name == p.DONE:
+            self._cycle_next()
+
+    def _cycle_next(self):
+        """On to the next step. A move that is already there sends no segments (no DONE
+        comes), so go straight on past it."""
+        c = self.cycle
+        while self.cycle is c:
+            c.k += 1
+            c.waiting = None
+            ok, _ = self._cycle_start_step()
+            if not ok or self.cycle is not c or c.waiting == 'home' or self.run is not None:
+                return
+
+    def _cycle_finish(self):
+        c = self.cycle
+        self.cycle = None
+        self._limits_to_restore |= c.stretched
+        self._restore_limits()
+        homing = {st.joint for st in c.steps if st.kind == 'home'}
+        others = [j.urdf_name for j in self.config.joints if j.name not in homing]
+        text = f'Home all done: homed {", ".join(c.homed)}.'
+        if others:
+            text += (f' Not homed by the cycle: {", ".join(others)} (they keep the position '
+                     'the board had; Home ▾ or Set home here)')
+        self._say(text)
+        return True, 'OK'
+
+    def _cycle_fail(self, message, say=True):
+        c = self.cycle
+        self.cycle = None
+        if c is not None:
+            self._limits_to_restore |= c.stretched
+            self._restore_limits()
+        if say:
+            step = c.steps[c.k] if c is not None and c.k < len(c.steps) else None
+            where = f' at step {c.k + 1} ({step})' if step is not None else ''
+            self._say(f'Home all stopped{where}: {message}')
+        return False, message
+
+    def _restore_limits(self):
+        """Put stretched LIMITS back (the board takes LIMITS only while not moving)."""
+        if not self._limits_to_restore or not self.link or self.run is not None:
+            return
+        if self.board.get('state') not in (p.IDLE, p.FAULT):
+            return
+        for name in sorted(self._limits_to_restore):
+            j = self.config.joint(name)
+            lo, hi = j.step_limits()
+            ok, _ = self._command('LIMITS', name, lo, hi, j.max_rate())
+            if ok:
+                self._limits_to_restore.discard(name)
 
     def assume_homed(self):
         """Tell the board the arm is sitting at its home position, for the joints that have
@@ -533,6 +724,8 @@ class ArmBridge:
     def _check_can_move(self):
         if not self.link:
             return False, 'Not connected to the board'
+        if self.cycle is not None:
+            return False, 'Home all is running'
         if self.jog_enabled:
             return False, 'Turn Jog off first'
         if self.run:
@@ -577,6 +770,8 @@ class ArmBridge:
             return True, 'OK'
         if not self._jogger:
             return False, 'Jogging is unavailable (arm_bridge could not load the arm geometry)'
+        if self.cycle is not None:
+            return False, 'Home all is running'
         if not self.link:
             return False, 'Not connected to the board'
         if self.run:

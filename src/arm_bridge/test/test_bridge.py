@@ -523,6 +523,7 @@ def _jogging_bridge(config, link):
     bridge.enable(True)
     bridge.assume_homed()
     _poll_until(bridge, lambda: bridge.board.get('homed') == '1')
+    _r_where_homing_leaves_it(bridge, config)
     return bridge
 
 
@@ -763,7 +764,7 @@ def test_homegate_is_checked_and_switches_the_method():
     _configured(sim, 'HOMESG YAW 30 180 40 2 2 8 3 28')            # back to stall
     assert sim.home_sg and not sim.home_gate
     hello = p.parse_line(sim.handle('HELLO', 0)[0])
-    assert hello.values['homing'] == 'stall,gate' and hello.values['fw'] == 'fake-0.9'
+    assert hello.values['homing'] == 'stall,gate' and hello.values['fw'] == 'fake-0.10'
     assert not sim.home_gate and not sim.home_sg                    # forgotten at HELLO
 
 
@@ -863,3 +864,63 @@ def test_old_firmware_cannot_home_to_gates(config, tmp_path):
     assert bridge.enable(True)[0]
     ok, message = bridge.home('Yaw')
     assert not ok and 'flash the current firmware' in message
+
+
+# ----- the full homing cycle (arm.yaml home_sequence) ----------------------------------------
+
+def test_home_all_runs_the_cycle_in_order(config, tmp_path):
+    sim = BoardSim(home_speedup=20)
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=lambda m: None)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.home_all() == (False, 'Turn the motors on first')
+    assert bridge.enable(True)[0]
+    assert bridge.home_all() == (True, 'OK')
+    assert bridge.home_all() == (False, 'Already homing all')
+    assert bridge.home('Z') == (False, 'Home all is running')
+    assert bridge.move_joint(1, 0.05) == (False, 'Home all is running')
+
+    r = config.joint('R')
+    i_r = config.names.index('R')
+    messages, r_seen = [], []
+
+    def finished():
+        if not messages or messages[-1] != bridge.message:
+            messages.append(bridge.message)
+        if bridge.positions is not None:
+            r_seen.append(bridge.positions[i_r])
+        return bridge.cycle is None
+    _poll_until(bridge, finished, timeout=60.0)
+
+    assert bridge.message.startswith('Home all done: homed R, Yaw, Z, Pitch.'), messages
+    assert 'Not homed by the cycle: Theta, Focus' in bridge.message
+    # In order: R homed, pulled in to 0 (past its 1 cm min), Yaw, R out to 1 cm, Z, Pitch.
+    steps = [m for m in messages if m.startswith('Home all ')]
+    assert [m.split(': ', 1)[1] for m in steps[:-1]] == [
+        'homing R…', 'moving R to 0 mm…', 'homing Yaw…', 'moving R to 10 mm…', 'homing Z…',
+        'homing Pitch…']
+    assert min(r_seen) == pytest.approx(0.0, abs=1e-5)       # pulled right in for Yaw
+    pos = bridge.positions
+    assert pos[i_r] == pytest.approx(r.min, abs=1e-5)       # back out to 1 cm
+    for name in ('Z', 'YAW', 'PITCH'):
+        j = config.joint(name)
+        assert pos[config.names.index(name)] == pytest.approx(j.homing.end, abs=3e-3), name
+    assert bridge.board['homed'] == '1'
+    assert bridge.board['found'] == '0,1,1,1,1,0'           # Theta and Focus: declared only
+    # R's board limit is back to 1 cm: the stretch was for the cycle only.
+    assert sim.limits[i_r][:2] == r.step_limits()
+
+
+def test_home_all_stops_and_puts_the_limits_back(config, tmp_path):
+    sim = BoardSim(home_speedup=20)
+    bridge = ArmBridge(config, _serve_sim(sim, tmp_path), log=lambda m: None)
+    _poll_until(bridge, lambda: bridge.connected and bridge.board)
+    assert bridge.enable(True)[0]
+    i_r = config.names.index('R')
+    assert bridge.home_all()[0]
+    # Stop it while R is being pulled in (its limit stretched to the stop).
+    _poll_until(bridge, lambda: 'moving R to 0 mm' in bridge.message, timeout=30.0)
+    assert sim.limits[i_r][0] == config.joint('R').to_steps(0.0)
+    bridge.stop()
+    _poll_until(bridge, lambda: bridge.cycle is None and bridge.board.get('state') == p.IDLE)
+    assert bridge.message.startswith('Home all stopped at step 2 (move R to 0): Stopped')
+    _poll_until(bridge, lambda: sim.limits[i_r][:2] == config.joint('R').step_limits())

@@ -77,11 +77,11 @@ def test_driver_table_order():
                         '- HOMEGATE THETA 1 3 14',
                         '- HOMECFG Z 1 3200 4800 24000 28000 21609 400 0 1600',
                         '- HOMESG Z 0 2000 40 3 2 16 3 40',
-                        '- HOMECFG R -1 3200 8000 40000 20800 0 400 2400 1600',
+                        '- HOMECFG R -1 3200 8000 40000 20800 0 800 2400 1600',
                         '- HOMESG R 0 1100 40 3 2 16 3 40',
                         '- HOMECFG YAW -1 713 3564 28513 47047 0 143 2138 356',
                         '- HOMEGATE YAW 1 3 21',
-                        '- HOMECFG PITCH 1 764 1528 15279 15279 6188 191 573 573',
+                        '- HOMECFG PITCH 1 764 1528 15279 15279 6188 3188 573 573',
                         '- HOMESG PITCH 0 1200 40 2 2 8 3 57',
                         '- HOMECFG FOCUS -1 477 917 9167 5501 0 28 413 367',
                         '- HOMESG FOCUS 0 1000 40 2 2 8 3 28']
@@ -190,7 +190,7 @@ def test_homing_blocks_turn_into_homecfg_and_homesg_steps():
                                 400, 0, 1600)
     # drop 0.4 = 40 %, max_spread 0.5 mm = 40 steps.
     assert z.homesg_args() == ('Z', z.homing.sgt, z.homing.current_ma, 40, 3, 2, 16, 3, 40)
-    assert r.homing.direction == -1 and r.homing.end == pytest.approx(0.005)
+    assert r.homing.direction == -1 and r.homing.end == pytest.approx(0.01)
     assert r.homecfg_args()[6] == 0 and r.homecfg_args()[8] == 2400   # stop at step 0
     assert focus.homing.sgt == 0 and focus.homesg_args()[1] == 0    # no DIAG backstop
     text = '\n'.join(lines(cfg))
@@ -313,7 +313,7 @@ def test_pitch_homes_camera_back_by_stall():
 
 
 def test_pitch_stall_stop_must_be_past_max(raw):
-    raw['joints']['PITCH']['homing']['stop_at'] = 1.5
+    raw['joints']['PITCH']['homing']['stop_at'] = 0.7     # under max (0.7854)
     with pytest.raises(ConfigError, match='PITCH: homing: the max limit is past the hard stop'):
         _parse(raw)
 
@@ -342,3 +342,34 @@ def test_gate_homing_has_no_stall_checks(raw):
     h.update(gate_at=-1.0, retouch=0.0005)
     raw['joints']['THETA']['continuous'] = False
     assert _parse(raw).joint('THETA').homing.gate_at == -1.0
+
+
+# ----- the full homing cycle (home_sequence) -----------------------------------------------
+
+def test_home_sequence_is_r_yaw_r_z_pitch():
+    cfg = load(CONFIG)
+    assert [str(s) for s in cfg.home_sequence] == [
+        'home R', 'move R to 0', 'home YAW', 'move R to 0.01', 'home Z', 'home PITCH']
+    r = cfg.joint('R')
+    assert r.min == 0.01 and r.homing.end == pytest.approx(r.min)   # R homes to 1 cm out
+    assert arm_config.move_range(r) == (0.0, r.max)       # the cycle may pull R in to its stop
+
+
+@pytest.mark.parametrize('sequence, message', [
+    (['move R 0.05', 'home R'], 'home R earlier in the cycle first'),
+    (['home R', 'move R -0.01'], r'-0.01 is outside \[0, 0.195\]'),
+    (['home R', 'move R 0.0'], 'R ends at 0, outside its limits'),
+    (['home Q'], 'no joint Q'),
+    (['spin R'], 'want "home <JOINT>"'),
+    (['home R', 'move R far'], "'far' is not a number"),
+    ('home R', 'must be a list'),
+])
+def test_bad_home_sequence_is_refused(raw, sequence, message):
+    raw['home_sequence'] = sequence
+    with pytest.raises(ConfigError, match=message):
+        _parse(raw)
+
+
+def test_home_sequence_is_optional(raw):
+    del raw['home_sequence']
+    assert _parse(raw).home_sequence == []

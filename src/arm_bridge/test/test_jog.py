@@ -84,7 +84,7 @@ def start_line(jogger, x0, y0):
                   0.0, 0.0, 1.0])
 
 
-EDGE = 0.17    # crossings run x = -EDGE..EDGE: inside R's reach (wrist 25..225 mm out)
+EDGE = 0.17    # crossings run x = -EDGE..EDGE: inside R's reach (wrist 35..220 mm out)
 
 
 def cross_the_reach(jogger, offset):
@@ -124,12 +124,12 @@ def test_constant_speed_across_the_reach(jogger):
 
 
 def test_slows_only_where_the_joints_need_it_and_stays_straight(jogger):
-    """Passing 3.5 cm from the Theta axis (R's min keeps the wrist about 3 cm out) needs more
+    """Passing 4 cm from the Theta axis (R's 1 cm min keeps the wrist about 3.5 cm out) needs more
     of Theta/Yaw than max_accel allows at 0.1 m/s: it slows along the line around the middle,
     and the line stays straight."""
-    points, qds = cross_the_reach(jogger, 0.035)
+    points, qds = cross_the_reach(jogger, 0.04)
     v = speeds(points)
-    assert np.max(np.abs(points[:, 1] - 0.035)) < 1e-5
+    assert np.max(np.abs(points[:, 1] - 0.04)) < 1e-5
     assert v.min() < 0.07
     middle = np.abs(points[1:, 0]) < 0.03
     far = np.abs(points[1:, 0]) > 0.15

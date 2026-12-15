@@ -9,7 +9,8 @@ Services (std_srvs): /arm/run, /arm/go_to_start (move to the path's first point 
 /arm/stop, /arm/clear (Trigger), /arm/enable
 (SetBool), and /arm/assume_homed (Trigger: tells the board the joints that have no homing
 are sitting at the home position). /arm/home_joint (HomeJoint) homes one joint by its
-arm.yaml homing (D-38). /arm/move_joint (MoveJoint) moves one joint, for the manual
+arm.yaml homing (D-38). /arm/home_all (Trigger) runs the full homing cycle, arm.yaml's
+home_sequence (R, R in to 0, Yaw, R out to min, Z, Pitch). /arm/move_joint (MoveJoint) moves one joint, for the manual
 jogging window.
 
 Live jogging (docs/controller_jog_plan.md): /arm/jog_enable (SetBool) switches it on (off at
@@ -84,7 +85,7 @@ class BridgeNode(Node):
         b = self._bridge
         for name, function in (('run', self._run), ('go_to_start', self._go_to_start),
                                ('stop', b.stop), ('clear', b.clear),
-                               ('assume_homed', b.assume_homed)):
+                               ('assume_homed', b.assume_homed), ('home_all', b.home_all)):
             self.create_service(Trigger, topics.arm_trigger(name),
                                 self._trigger_handler(function))
         self.create_service(SetBool, topics.ARM_ENABLE, self._on_enable)
